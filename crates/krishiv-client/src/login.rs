@@ -381,10 +381,15 @@ mod tests {
     use crate::fake::{Fake, Reply};
 
     fn device_reply(complete: bool) -> Reply {
+        device_reply_living(complete, 30)
+    }
+
+    /// The device reply for a code that lives `expires_in` seconds, polled every 5.
+    fn device_reply_living(complete: bool, expires_in: u64) -> Reply {
         let mut body = json!({
             "device_code": "kdev_1", "user_code": "BCDF-GHJK",
             "verification_uri": "http://localhost:8470/device",
-            "expires_in": 30, "interval": 5
+            "expires_in": expires_in, "interval": 5
         });
         if complete {
             body["verification_uri_complete"] =
@@ -449,8 +454,9 @@ mod tests {
     #[test]
     fn device_flow_polls_slows_down_honours_retry_after_and_stores_the_token() {
         let dir = tempfile::tempdir().unwrap();
+        // A code living 600 s, so no wait is cut short by its end.
         let fake = Fake::start(vec![
-            device_reply(true),
+            device_reply_living(true, 600),
             class(400, "KRISHIV_AUTHORIZATION_PENDING"),
             class(400, "KRISHIV_SLOW_DOWN"),
             Reply::json(
