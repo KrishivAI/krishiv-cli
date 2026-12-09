@@ -33,6 +33,7 @@ const CALLS: &[Call] = &[
                 "device_code",
                 "user_code",
                 "verification_uri",
+                "verification_uri_complete",
                 "expires_in",
                 "interval",
             ],
@@ -153,5 +154,54 @@ fn the_token_request_names_the_device_grant() {
     assert!(
         values.iter().any(|v| v == "device_code"),
         "GrantType has no device_code: {values:?}"
+    );
+}
+
+/// A key of `node`, at any depth, that is prose or an annotation; the keys of a `properties` map are
+/// property names and are not looked at, only their schemas.
+fn prose_key(node: &Value) -> Option<String> {
+    match node {
+        Value::Object(map) => map.iter().find_map(|(k, v)| {
+            if matches!(
+                k.as_str(),
+                "description" | "summary" | "example" | "examples" | "title"
+            ) || k.starts_with("x-")
+            {
+                Some(k.clone())
+            } else if k == "properties" {
+                v.as_object()
+                    .and_then(|props| props.values().find_map(prose_key))
+            } else {
+                prose_key(v)
+            }
+        }),
+        Value::Array(items) => items.iter().find_map(prose_key),
+        _ => None,
+    }
+}
+
+#[test]
+fn the_pin_holds_only_what_the_client_calls_and_no_prose() {
+    let doc = doc();
+    let paths = doc["paths"]
+        .as_object()
+        .unwrap_or_else(|| panic!("openapi.json has no paths"));
+    for (path, ops) in paths {
+        let ops = ops
+            .as_object()
+            .unwrap_or_else(|| panic!("{path} is not an object"));
+        for method in ops.keys() {
+            assert!(
+                CALLS
+                    .iter()
+                    .any(|c| c.path == path.as_str() && c.method == method.as_str()),
+                "{method} {path} is pinned but the client does not call it; trim it (openapi/trim.py)"
+            );
+        }
+    }
+    assert_eq!(
+        prose_key(&doc["paths"]).or_else(|| prose_key(&doc["components"])),
+        None,
+        "the pin keeps no descriptions or annotations; write it with openapi/trim.py"
     );
 }

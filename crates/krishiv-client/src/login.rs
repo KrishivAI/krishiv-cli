@@ -5,7 +5,9 @@
 //! The device flow of platformd (RFC 8628 in platformd's own error shape): `POST /api/v1/auth/device`
 //! gives a user code and a page; the person approves it in the console while the CLI polls
 //! `POST /api/v1/auth/token` every `interval` seconds, five seconds slower after each
-//! `KRISHIV_SLOW_DOWN`, and as long as a 429's `Retry-After` asks. The states are told apart by
+//! `KRISHIV_SLOW_DOWN` or a lost connection or 5xx (polled again, never final), and as long as a 429's
+//! `Retry-After` asks; the server's `interval` and `expires_in` are bounded (60 s, 30 min). The token
+//! store is checked before the flow starts, and a token it then fails to keep is revoked. The states are told apart by
 //! `error.class`, never by `error.code`. `--token-stdin` stores a token made in the console instead,
 //! after `GET /api/v1/me` accepts it.
 
@@ -17,10 +19,11 @@ use serde_json::{Value, json};
 use crate::api::{
     self, ApiError, PlatformError, clean, client_for, get_me, json_ok, missing, profile_name,
 };
-use crate::http::Client;
+use crate::http::{Client, HttpError, Response};
 use crate::token_store::{StoreEnv, StoredToken};
 
-/// `krishiv login`.
+/// `krishiv login`. The console shows the request as "krishiv CLI on <this machine's host name>" (the host name
+/// is sent to the platform where the system names one in `/proc` or `/etc/hostname`).
 #[derive(Debug, clap::Args)]
 pub struct LoginArgs {
     /// The platform: `https://host[:port]`, a bare host (https), or `http://` to a loopback host.
@@ -30,7 +33,7 @@ pub struct LoginArgs {
     #[arg(long)]
     pub(crate) token_stdin: bool,
     /// The profile to sign in (default `KRISHIV_PROFILE`, else `default`).
-    #[arg(long)]
+    #[arg(short = 'p', long)]
     pub(crate) profile: Option<String>,
 }
 
@@ -59,7 +62,7 @@ impl std::fmt::Debug for Io<'_> {
 }
 
 /// Runs `krishiv login`; the process exit code.
-pub fn run(args: &LoginArgs) -> i32 {
+pub fn run_login(args: &LoginArgs) -> i32 {
     let stdout = std::io::stdout();
     let stderr = std::io::stderr();
     let stdin = std::io::stdin();
@@ -76,7 +79,7 @@ pub fn run(args: &LoginArgs) -> i32 {
         now: SystemTime::now,
     };
     let result = login(args, &mut io);
-    api::finish(result, "login", io.err)
+    api::finish(result, "login", false, io.err)
 }
 
 /// The command, over `io`.
@@ -103,6 +106,8 @@ pub(crate) fn login(args: &LoginArgs, io: &mut Io<'_>) -> Result<(), PlatformErr
     };
     let client = client_for(&host)?;
     let host = client.base().to_url();
+    // Before any token exists: a store that cannot take it must fail now, not after the approval.
+    io.env.prepare()?;
     let (token, expires_at) = if args.token_stdin {
         (read_token(io.stdin)?, None)
     } else {
@@ -115,13 +120,14 @@ pub(crate) fn login(args: &LoginArgs, io: &mut Io<'_>) -> Result<(), PlatformErr
     let me = get_me(&client, &token)?;
     let stored = StoredToken {
         host: host.clone(),
-        token,
+        token: token.clone(),
         expires_at: expires_at.clone(),
     };
-    let path = io.env.save(&profile, stored)?;
+    let path = store_or_revoke(&client, &io.env, &profile, stored)?;
+    let mode = if cfg!(unix) { "mode 0600, " } else { "" };
     let _ = writeln!(
         io.err,
-        "The token is stored in {} (mode 0600, profile `{profile}`).",
+        "The token is stored in {} ({mode}profile `{profile}`).",
         path.display()
     );
     let who = me
@@ -176,6 +182,10 @@ pub(crate) struct Issued {
 const SLOW_DOWN_SECONDS: u64 = 5;
 /// The longest `Retry-After` honoured; a longer one ends the sign-in.
 const MAX_RETRY_AFTER_SECONDS: u64 = 300;
+/// The longest a device sign-in is waited for, whatever the server says.
+const MAX_EXPIRES_IN_SECONDS: u64 = 30 * 60;
+/// The longest poll interval taken from the server.
+const MAX_INTERVAL_SECONDS: u64 = 60;
 
 /// Starts a device sign-in, tells the person where to approve it, and polls until it ends.
 pub(crate) fn device_flow(
@@ -185,8 +195,8 @@ pub(crate) fn device_flow(
 ) -> Result<Issued, PlatformError> {
     let body = json!({ "client_name": client_name }).to_string();
     let resp = client.send("POST", "/api/v1/auth/device", None, Some(body.as_bytes()))?;
-    if resp.status == 409 {
-        return Err(not_ready(client));
+    if let Some(e) = not_ready(client, &resp) {
+        return Err(e);
     }
     let doc = json_ok(&resp)?;
     let route = "/api/v1/auth/device";
@@ -197,12 +207,17 @@ pub(crate) fn device_flow(
         .ok_or_else(|| missing(route, "device_code"))?
         .to_owned();
     let user_code = text("user_code").ok_or_else(|| missing(route, "user_code"))?;
-    let expires_in = doc.get("expires_in").and_then(Value::as_u64).unwrap_or(600);
+    // The server's numbers are bounded here: a sign-in waits at most 30 minutes, a poll at most a minute apart.
+    let expires_in = doc
+        .get("expires_in")
+        .and_then(Value::as_u64)
+        .unwrap_or(600)
+        .clamp(1, MAX_EXPIRES_IN_SECONDS);
     let mut interval = doc
         .get("interval")
         .and_then(Value::as_u64)
         .unwrap_or(5)
-        .max(1);
+        .clamp(1, MAX_INTERVAL_SECONDS);
     let page = text("verification_uri")
         .filter(|u| is_web_address(u))
         .unwrap_or_else(|| format!("{}/device", client.base().to_url()));
@@ -232,10 +247,22 @@ pub(crate) fn device_flow(
                     .to_owned(),
             ));
         }
-        (io.sleep)(Duration::from_secs(wait));
-        waited = waited.saturating_add(wait);
+        // Never past the end of the code's life.
+        let wait_now = wait.min(expires_in - waited);
+        (io.sleep)(Duration::from_secs(wait_now));
+        waited = waited.saturating_add(wait_now);
         wait = interval;
-        let resp = client.send("POST", "/api/v1/auth/token", None, Some(poll.as_bytes()))?;
+        let resp = match client.send("POST", "/api/v1/auth/token", None, Some(poll.as_bytes())) {
+            Ok(resp) => resp,
+            // A lost connection or a timeout while the person approves: back off and ask again (RFC 8628
+            // §3.5), until the code expires. An answer that cannot be read is final.
+            Err(HttpError::Connect(..) | HttpError::Io(..)) => {
+                interval = (interval + SLOW_DOWN_SECONDS).min(MAX_INTERVAL_SECONDS);
+                wait = interval;
+                continue;
+            }
+            Err(e) => return Err(e.into()),
+        };
         match resp.status {
             200..=299 => {
                 let doc = json_ok(&resp)?;
@@ -243,12 +270,27 @@ pub(crate) fn device_flow(
                     .get("access_token")
                     .and_then(Value::as_str)
                     .ok_or_else(|| missing("/api/v1/auth/token", "access_token"))?;
+                // Sent back in a header on every request: visible ASCII only.
+                if token.is_empty() || !token.bytes().all(|b| b.is_ascii_graphic()) {
+                    return Err(PlatformError::Other(
+                        "the platform issued a token with characters a header cannot carry".to_owned(),
+                    ));
+                }
                 return Ok(Issued {
                     token: token.to_owned(),
                     expires_in: doc.get("expires_in").and_then(Value::as_u64),
                 });
             }
-            409 => return Err(not_ready(client)),
+            409 => {
+                return Err(not_ready(client, &resp).unwrap_or_else(|| {
+                    PlatformError::Api(Box::new(ApiError::from_response(&resp)))
+                }));
+            }
+            // A proxy's or the platform's passing failure: ask again, slower.
+            500..=599 => {
+                interval = (interval + SLOW_DOWN_SECONDS).min(MAX_INTERVAL_SECONDS);
+                wait = interval;
+            }
             429 => {
                 let after = resp
                     .header("retry-after")
@@ -264,7 +306,7 @@ pub(crate) fn device_flow(
                 match e.class.as_deref() {
                     Some("KRISHIV_AUTHORIZATION_PENDING") => {}
                     Some("KRISHIV_SLOW_DOWN") => {
-                        interval = interval.saturating_add(SLOW_DOWN_SECONDS);
+                        interval = (interval + SLOW_DOWN_SECONDS).min(MAX_INTERVAL_SECONDS);
                         wait = interval;
                     }
                     Some("KRISHIV_ACCESS_DENIED") => {
@@ -297,11 +339,38 @@ fn is_web_address(text: &str) -> bool {
         && !text.contains(char::is_whitespace)
 }
 
-fn not_ready(client: &Client) -> PlatformError {
-    PlatformError::Other(format!(
-        "{} is not set up yet; run `krishiv platform init` (or `platformd init`) there first",
+/// Saves `stored`; when that fails, a token stored nowhere must not stay valid, so it is ended on the
+/// platform before the error is returned.
+fn store_or_revoke(
+    client: &Client,
+    env: &StoreEnv,
+    profile: &str,
+    stored: StoredToken,
+) -> Result<std::path::PathBuf, PlatformError> {
+    let token = stored.token.clone();
+    env.save(profile, stored).map_err(|e| {
+        let revoked = client
+            .send("DELETE", "/api/v1/me/tokens/current", Some(&token), None)
+            .is_ok_and(|r| (200..300).contains(&r.status) || r.status == 401);
+        let note = if revoked {
+            "the new token was revoked"
+        } else {
+            "the new token could not be revoked; end it in the console's token page"
+        };
+        PlatformError::Other(format!("{e} ({note})"))
+    })
+}
+
+/// A 409 whose `code` is `not_ready`: the platform has not been set up. Any other 409 is the answer's own
+/// error.
+fn not_ready(client: &Client, resp: &Response) -> Option<PlatformError> {
+    if resp.status != 409 || ApiError::from_response(resp).code.as_deref() != Some("not_ready") {
+        return None;
+    }
+    Some(PlatformError::Other(format!(
+        "{} is not set up yet; run `krishiv platform init` there first",
         client.base().to_url()
-    ))
+    )))
 }
 
 #[cfg(test)]
@@ -359,7 +428,7 @@ mod tests {
             now: || SystemTime::UNIX_EPOCH,
         };
         let result = login(args, &mut io);
-        let code = api::finish(result, "login", io.err);
+        let code = api::finish(result, "login", false, io.err);
         Run {
             code,
             out: String::from_utf8(out).unwrap(),
@@ -486,6 +555,126 @@ mod tests {
         let r = run_login(&args(Some(fake.url())), env, "");
         assert_eq!(r.code, 1);
         assert!(r.err.contains("run `krishiv platform init`"), "{}", r.err);
+    }
+
+    #[test]
+    fn another_409_is_the_answers_own_error() {
+        let fake = Fake::start(vec![Reply::json(
+            409,
+            &json!({"error": {"code": "conflict", "class": "KRISHIV_X", "message": "busy"}}),
+        )]);
+        let dir = tempfile::tempdir().unwrap();
+        let env = StoreEnv {
+            credentials: Some(dir.path().join("c.json")),
+            ..StoreEnv::default()
+        };
+        let r = run_login(&args(Some(fake.url())), env, "");
+        assert_eq!(r.code, crate::api::EXIT_CONFLICT, "{}", r.err);
+        assert!(!r.err.contains("platform init"), "{}", r.err);
+        assert!(r.err.contains("busy"), "{}", r.err);
+    }
+
+    #[test]
+    fn a_store_that_cannot_keep_the_token_fails_before_the_flow() {
+        let fake = Fake::start(vec![device_reply(false)]);
+        let r = run_login(
+            &args(Some(fake.url())),
+            StoreEnv {
+                storage: Some("keychain".into()),
+                ..StoreEnv::default()
+            },
+            "",
+        );
+        assert_eq!(r.code, EXIT_USAGE, "{}", r.err);
+        // No home folder (the Windows case before USERPROFILE was read): also before any request.
+        let r = run_login(&args(Some(fake.url())), StoreEnv::default(), "");
+        assert_eq!(r.code, 1, "{}", r.err);
+        assert!(r.err.contains("no home directory"), "{}", r.err);
+        assert!(
+            fake.requests().is_empty(),
+            "nothing was asked of the platform"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_readable_credentials_file_fails_before_the_flow() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("c.json");
+        std::fs::write(&path, "{\"version\":1,\"profiles\":{}}").unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        let fake = Fake::start(vec![device_reply(false)]);
+        let env = StoreEnv {
+            credentials: Some(path),
+            ..StoreEnv::default()
+        };
+        let r = run_login(&args(Some(fake.url())), env, "");
+        assert_eq!(r.code, 1, "{}", r.err);
+        assert!(r.err.contains("chmod 600"), "{}", r.err);
+        assert!(fake.requests().is_empty());
+    }
+
+    #[test]
+    fn a_token_that_cannot_be_stored_is_revoked() {
+        let fake = Fake::start(vec![Reply::empty(204)]);
+        let client = client_for(&fake.url()).unwrap();
+        let env = StoreEnv {
+            storage: Some("keychain".into()),
+            ..StoreEnv::default()
+        };
+        let stored = StoredToken {
+            host: fake.url(),
+            token: "kcli_new".into(),
+            expires_at: None,
+        };
+        let e = store_or_revoke(&client, &env, "default", stored).unwrap_err();
+        assert!(e.to_string().contains("the new token was revoked"), "{e}");
+        let req = &fake.requests()[0];
+        assert_eq!(req.line(), "DELETE /api/v1/me/tokens/current");
+        assert_eq!(req.bearer.as_deref(), Some("kcli_new"));
+    }
+
+    #[test]
+    fn passing_failures_are_polled_again_and_server_numbers_are_bounded() {
+        let dir = tempfile::tempdir().unwrap();
+        let fake = Fake::start(vec![
+            device_reply(false),
+            Reply::empty(503),
+            Reply::json(
+                200,
+                &json!({"access_token": "kcli_abc", "token_type": "Bearer"}),
+            ),
+            me(),
+        ]);
+        let env = StoreEnv {
+            credentials: Some(dir.path().join("c.json")),
+            ..StoreEnv::default()
+        };
+        let r = run_login(&args(Some(fake.url())), env, "");
+        assert_eq!(r.code, 0, "{}", r.err);
+        // interval 5; the 503 slows it to 10.
+        assert_eq!(r.sleeps, vec![5, 10]);
+
+        // A server asking for a 126-year interval: one minute at most, and never past the code's life.
+        let dir = tempfile::tempdir().unwrap();
+        let fake = Fake::start(vec![
+            Reply::json(
+                200,
+                &json!({"device_code": "kdev_1", "user_code": "BCDF-GHJK",
+                        "verification_uri": "http://localhost:8470/device",
+                        "expires_in": 90, "interval": 4_000_000_000_u64}),
+            ),
+            class(400, "KRISHIV_AUTHORIZATION_PENDING"),
+            class(400, "KRISHIV_AUTHORIZATION_PENDING"),
+        ]);
+        let env = StoreEnv {
+            credentials: Some(dir.path().join("c.json")),
+            ..StoreEnv::default()
+        };
+        let r = run_login(&args(Some(fake.url())), env, "");
+        assert_eq!(r.code, EXIT_AUTH, "{}", r.err);
+        assert_eq!(r.sleeps, vec![60, 30]);
     }
 
     #[test]

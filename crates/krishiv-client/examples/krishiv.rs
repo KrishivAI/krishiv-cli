@@ -3,7 +3,9 @@
 //! `cargo run --example krishiv -- login https://host:port`, then `whoami` and `logout`.
 
 use clap::{Parser, Subcommand};
-use krishiv_client::commands::{LoginArgs, LogoutArgs, WhoamiArgs, run, run_logout, run_whoami};
+use krishiv_client::commands::{
+    LoginArgs, LogoutArgs, WhoamiArgs, run_login, run_logout, run_whoami,
+};
 
 /// The Krishiv command line (example build).
 #[derive(Debug, Parser)]
@@ -26,7 +28,7 @@ enum Command {
 fn main() {
     let cli = Cli::parse();
     let code = match &cli.command {
-        Command::Login(args) => run(args),
+        Command::Login(args) => run_login(args),
         Command::Whoami(args) => run_whoami(args),
         Command::Logout(args) => run_logout(args),
     };
