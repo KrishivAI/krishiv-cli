@@ -50,7 +50,8 @@ pub(crate) enum TokenSource {
 /// A failure to read or write the stored token.
 #[derive(Debug, thiserror::Error)]
 pub(crate) enum StoreError {
-    /// The credentials file could be read by others.
+    /// The credentials file could be read by others (checked on Unix only).
+    #[cfg(unix)]
     #[error(
         "{path} can be read by other users; run `chmod 600 {path}` and try again",
         path = .0.display()

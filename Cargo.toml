@@ -17,7 +17,7 @@ authors = ["The Krishiv Authors"]
 clap = { version = "=4.6.7", default-features = false, features = ["std", "derive"] }
 rustls = { version = "=0.23.46", default-features = false, features = ["aws_lc_rs", "std", "tls12"] }
 rustls-platform-verifier = { version = "=0.7.1", default-features = false }
-serde_json = { version = "=1.0.154", default-features = false, features = ["std"] }
+serde_json = { version = "=1.0.157", default-features = false, features = ["std"] }
 thiserror = { version = "=2.0.21", default-features = false }
 rcgen = { version = "=0.14.10", default-features = false, features = ["aws_lc_rs", "crypto", "pem"] }
 tempfile = { version = "=3.27.0", default-features = false }
