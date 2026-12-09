@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-//! The blocking HTTP/1.1 client the platform commands talk to platformd with.
+//! The blocking HTTP/1.1 client the platform commands talk to the platform with.
 //!
 //! One request per connection (`Connection: close`), JSON bodies, a Bearer token. HTTPS checks the
 //! server's certificate against the operating system's trust store (`rustls-platform-verifier`,
@@ -15,7 +15,7 @@ use std::time::Duration;
 use rustls::pki_types::{CertificateDer, ServerName};
 use rustls::{ClientConfig, ClientConnection, StreamOwned};
 
-/// The largest response this client reads (headers and body); platformd's answers are small.
+/// The largest response this client reads (headers and body); the platform's answers are small.
 const MAX_RESPONSE_BYTES: usize = 8 * 1024 * 1024;
 
 /// A platform address: scheme, host, port and an optional path prefix.
@@ -316,6 +316,7 @@ fn exchange(mut stream: impl Read + Write, request: &[u8]) -> io::Result<Vec<u8>
     stream.flush()?;
     let mut raw = Vec::new();
     let mut chunk = [0_u8; 16 * 1024];
+    let mut scan = Scan::default();
     loop {
         match stream.read(&mut chunk) {
             Ok(0) => break,
@@ -327,7 +328,7 @@ fn exchange(mut stream: impl Read + Write, request: &[u8]) -> io::Result<Vec<u8>
                         "the response is too large",
                     ));
                 }
-                if framing(&raw) == Framing::Whole {
+                if scan.framing(&raw) == Framing::Whole {
                     break;
                 }
             }
@@ -350,38 +351,137 @@ enum Framing {
     Open,
 }
 
-fn framing(raw: &[u8]) -> Framing {
-    let Some(end) = raw.windows(4).position(|w| w == b"\r\n\r\n") else {
-        return Framing::Open;
+/// What the scan of the bytes read so far knows; each call looks only at the bytes that are new, so the
+/// whole read is linear in the answer's size.
+#[derive(Debug, Default)]
+struct Scan {
+    /// Where the next head starts (past any interim 1xx heads).
+    head_start: usize,
+    /// How far the search for the end of that head got.
+    searched: usize,
+    /// Set once the final head is read.
+    body: Option<Body>,
+}
+
+#[derive(Debug)]
+enum Body {
+    /// No body (204, 304), or the last chunk was read.
+    Done,
+    /// `Content-Length`: the offset in the buffer where the body ends.
+    EndsAt(usize),
+    /// Chunked: the offset of the next chunk-size line.
+    Chunk(usize),
+    /// Runs to the end of the connection (or the framing is malformed: the parse reports it).
+    ToClose,
+}
+
+impl Scan {
+    fn framing(&mut self, raw: &[u8]) -> Framing {
+        while self.body.is_none() {
+            let from = self.searched.max(self.head_start);
+            let Some(pos) = raw[from..].windows(4).position(|w| w == b"\r\n\r\n") else {
+                self.searched = raw.len().saturating_sub(3).max(self.head_start);
+                return Framing::Open;
+            };
+            let end = from + pos;
+            let head = String::from_utf8_lossy(&raw[self.head_start..end]).to_ascii_lowercase();
+            let status = head.split(' ').nth(1).unwrap_or_default();
+            if status.starts_with('1') {
+                // An interim answer (e.g. 103 Early Hints): the final one follows.
+                self.head_start = end + 4;
+                self.searched = end + 4;
+                continue;
+            }
+            let value = |name: &str| {
+                head.split("\r\n")
+                    .skip(1)
+                    .find_map(|l| l.split_once(':').filter(|(n, _)| n.trim() == name))
+                    .map(|(_, v)| v.trim().to_owned())
+            };
+            self.body = Some(if status == "204" || status == "304" {
+                Body::Done
+            } else if value("transfer-encoding").is_some_and(|v| v == "chunked") {
+                Body::Chunk(end + 4)
+            } else {
+                match value("content-length").and_then(|v| v.parse::<usize>().ok()) {
+                    Some(len) => (end + 4)
+                        .checked_add(len)
+                        .map_or(Body::ToClose, Body::EndsAt),
+                    None => Body::ToClose,
+                }
+            });
+        }
+        loop {
+            match self.body {
+                Some(Body::Done) => return Framing::Whole,
+                Some(Body::EndsAt(at)) if raw.len() >= at => return Framing::Whole,
+                Some(Body::Chunk(at)) => match next_chunk(&raw[at..]) {
+                    Chunk::Last => self.body = Some(Body::Done),
+                    Chunk::Next(len) => self.body = Some(Body::Chunk(at + len)),
+                    Chunk::Partial => return Framing::Open,
+                    Chunk::Bad => self.body = Some(Body::ToClose),
+                },
+                _ => return Framing::Open,
+            }
+        }
+    }
+}
+
+/// One step of a chunked body scan.
+enum Chunk {
+    /// The zero-length chunk.
+    Last,
+    /// A whole chunk of this many bytes (size line, data and CRLF).
+    Next(usize),
+    /// More bytes are needed.
+    Partial,
+    /// Malformed.
+    Bad,
+}
+
+fn next_chunk(rest: &[u8]) -> Chunk {
+    let Some(eol) = rest.windows(2).position(|w| w == b"\r\n") else {
+        return Chunk::Partial;
     };
-    let head = String::from_utf8_lossy(&raw[..end]).to_ascii_lowercase();
-    let rest = &raw[end + 4..];
-    let value = |name: &str| {
-        head.split("\r\n")
-            .skip(1)
-            .find_map(|l| l.split_once(':').filter(|(n, _)| n.trim() == name))
-            .map(|(_, v)| v.trim().to_owned())
+    let Ok(line) = std::str::from_utf8(&rest[..eol]) else {
+        return Chunk::Bad;
     };
-    let status = head.split(' ').nth(1).unwrap_or_default();
-    if status.starts_with('1') || status == "204" || status == "304" {
-        return Framing::Whole;
+    let Ok(size) = usize::from_str_radix(line.split(';').next().unwrap_or_default().trim(), 16)
+    else {
+        return Chunk::Bad;
+    };
+    if size == 0 {
+        return Chunk::Last;
     }
-    if value("transfer-encoding").is_some_and(|v| v == "chunked") {
-        return if dechunk(rest).is_ok() {
-            Framing::Whole
-        } else {
-            Framing::Open
-        };
+    let Some(end) = size.checked_add(eol + 4) else {
+        return Chunk::Bad;
+    };
+    match rest.get(end - 2..end) {
+        None => Chunk::Partial,
+        Some(b"\r\n") => Chunk::Next(end),
+        Some(_) => Chunk::Bad,
     }
-    match value("content-length").and_then(|v| v.parse::<usize>().ok()) {
-        Some(len) if rest.len() >= len => Framing::Whole,
-        _ => Framing::Open,
+}
+
+/// Skips interim 1xx answers: the final answer's bytes.
+fn final_answer(mut raw: &[u8]) -> &[u8] {
+    while let Some(end) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+        let interim = raw
+            .split(|&b| b == b' ')
+            .nth(1)
+            .is_some_and(|s| s.first() == Some(&b'1'));
+        if !interim {
+            break;
+        }
+        raw = &raw[end + 4..];
     }
+    raw
 }
 
 /// Parses a whole HTTP/1.x response; the body framed by `Content-Length`, chunked encoding or
 /// the end of the connection.
 fn parse_response(raw: &[u8]) -> Result<Response, String> {
+    let raw = final_answer(raw);
     let end = raw
         .windows(4)
         .position(|w| w == b"\r\n\r\n")
@@ -662,6 +762,45 @@ mod tests {
                 "{token:?}"
             );
         }
+    }
+
+    fn framing(raw: &[u8]) -> Framing {
+        Scan::default().framing(raw)
+    }
+
+    #[test]
+    fn the_scan_is_incremental_and_skips_interim_answers() {
+        let answer: &[u8] = b"HTTP/1.1 103 Early Hints\r\nLink: </a>\r\n\r\nHTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n2\r\nab\r\n3;x=1\r\ncde\r\n0\r\n\r\n";
+        // Fed one byte at a time: Open until the last chunk's size line is complete.
+        let mut scan = Scan::default();
+        let last = answer.len() - 2;
+        for n in 1..=answer.len() {
+            let want = if n >= last {
+                Framing::Whole
+            } else {
+                Framing::Open
+            };
+            assert_eq!(scan.framing(&answer[..n]), want, "after {n} bytes");
+        }
+        let resp = parse_response(answer).unwrap();
+        assert_eq!((resp.status, resp.body.as_slice()), (200, &b"abcde"[..]));
+        // Content-Length after an interim head, fed in two parts.
+        let answer: &[u8] =
+            b"HTTP/1.1 103 Early Hints\r\n\r\nHTTP/1.1 201 Created\r\nContent-Length: 2\r\n\r\nok";
+        let mut scan = Scan::default();
+        assert_eq!(scan.framing(&answer[..20]), Framing::Open);
+        assert_eq!(scan.framing(&answer[..answer.len() - 1]), Framing::Open);
+        assert_eq!(scan.framing(answer), Framing::Whole);
+        assert_eq!(parse_response(answer).unwrap().status, 201);
+        // A malformed chunk is left to the parse (it runs to the close).
+        assert_eq!(
+            framing(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\nzz\r\n"),
+            Framing::Open
+        );
+        assert_eq!(
+            framing(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n2\r\nabXY0\r\n\r\n"),
+            Framing::Open
+        );
     }
 
     #[test]

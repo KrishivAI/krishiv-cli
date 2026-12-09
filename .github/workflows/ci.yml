@@ -115,6 +115,8 @@ jobs:
         with:
           fetch-depth: 0
           persist-credentials: false
+      - name: The commit check catches what it should
+        run: bash .github/scripts/test-check-commits.sh
       - name: Every commit is signed off (DCO) and names only human authors
         env:
           BASE: ${{ github.event.pull_request.base.sha }}
