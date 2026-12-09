@@ -210,6 +210,13 @@ impl Client {
         &self.base
     }
 
+    /// The same client with another per-request timeout (for a long poll).
+    #[must_use]
+    pub(crate) fn with_timeout(mut self, timeout: Duration) -> Self {
+        self.timeout = timeout;
+        self
+    }
+
     /// Sends `method path` (path from the API root, e.g. `/api/v1/me`) with an optional Bearer
     /// token and JSON body, and reads the whole answer.
     pub(crate) fn send(
@@ -218,6 +225,18 @@ impl Client {
         path: &str,
         bearer: Option<&str>,
         json: Option<&[u8]>,
+    ) -> Result<Response, HttpError> {
+        self.send_with(method, path, bearer, json, &[])
+    }
+
+    /// [`Client::send`] with extra request headers (names and values from this crate, never from a server).
+    pub(crate) fn send_with(
+        &self,
+        method: &str,
+        path: &str,
+        bearer: Option<&str>,
+        json: Option<&[u8]>,
+        headers: &[(&str, &str)],
     ) -> Result<Response, HttpError> {
         let authority = self.base.authority();
         let mut head = format!(
@@ -228,6 +247,9 @@ impl Client {
         );
         if let Some(token) = bearer {
             head.push_str(&format!("Authorization: Bearer {token}\r\n"));
+        }
+        for (name, value) in headers {
+            head.push_str(&format!("{name}: {value}\r\n"));
         }
         let body = json.unwrap_or_default();
         if json.is_some() {

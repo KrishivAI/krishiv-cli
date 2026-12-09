@@ -76,7 +76,7 @@ pub fn run(args: &LoginArgs) -> i32 {
         now: SystemTime::now,
     };
     let result = login(args, &mut io);
-    api::finish(result, "login", io.err)
+    api::finish(result, "login", false, io.err)
 }
 
 /// The command, over `io`.
@@ -359,7 +359,7 @@ mod tests {
             now: || SystemTime::UNIX_EPOCH,
         };
         let result = login(args, &mut io);
-        let code = api::finish(result, "login", io.err);
+        let code = api::finish(result, "login", false, io.err);
         Run {
             code,
             out: String::from_utf8(out).unwrap(),

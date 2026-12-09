@@ -56,10 +56,28 @@ const CALLS: &[Call] = &[
         request: None,
         answer: None,
     },
+    Call {
+        path: "/api/v1/w/{ws}/statements",
+        method: "post",
+        request: Some(("RunRequest", &["text", "compute", "wait_timeout"])),
+        answer: Some(("StatementBody", &["id", "state", "error"])),
+    },
+    Call {
+        path: "/api/v1/w/{ws}/statements/{statement}",
+        method: "get",
+        request: None,
+        answer: Some(("StatementBody", &["id", "state", "error"])),
+    },
+    Call {
+        path: "/api/v1/w/{ws}/statements/{statement}/result",
+        method: "get",
+        request: None,
+        answer: Some(("ResultPage", &["columns", "rows", "next_page_token"])),
+    },
 ];
 
 /// The fields of an error answer the client reads (`{"error": {...}}`).
-const ERROR_FIELDS: &[&str] = &["code", "class", "message", "hint", "support_id"];
+const ERROR_FIELDS: &[&str] = &["code", "class", "sqlstate", "message", "hint", "support_id"];
 
 fn doc() -> Value {
     serde_json::from_str(DOC).unwrap_or_else(|e| panic!("openapi.json does not parse: {e}"))
@@ -154,4 +172,27 @@ fn the_token_request_names_the_device_grant() {
         values.iter().any(|v| v == "device_code"),
         "GrantType has no device_code: {values:?}"
     );
+}
+
+#[test]
+fn a_statement_reports_its_failure_and_state_as_read() {
+    let doc = doc();
+    let failure = properties(&doc, "StatementFailure");
+    for field in ["class", "sqlstate", "message"] {
+        assert!(
+            failure.contains_key(field),
+            "StatementFailure has no field {field}"
+        );
+    }
+    let states = doc["components"]["schemas"]["WireState"]["enum"]
+        .as_array()
+        .unwrap_or_else(|| panic!("WireState is not an enum"));
+    for state in ["pending", "running", "succeeded", "failed", "cancelled"] {
+        assert!(
+            states.iter().any(|v| v == state),
+            "WireState has no {state}"
+        );
+    }
+    let column = properties(&doc, "ResultColumn");
+    assert!(column.contains_key("name"), "ResultColumn has no name");
 }

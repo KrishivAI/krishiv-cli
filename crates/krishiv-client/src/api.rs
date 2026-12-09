@@ -17,8 +17,14 @@ pub(crate) const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 pub(crate) const EXIT_FAILED: i32 = 1;
 /// Exit code: the command line was wrong or an answer was needed that could not be asked for.
 pub(crate) const EXIT_USAGE: i32 = 2;
-/// Exit code: not signed in, or the platform refused the sign-in.
+/// Exit code: a guard stopped the command before it ran (a quota, or a rate limit after the retries).
+pub(crate) const EXIT_NOT_RUN: i32 = 3;
+/// Exit code: not signed in, the sign-in expired, or permission denied.
 pub(crate) const EXIT_AUTH: i32 = 4;
+/// Exit code: the named object does not exist.
+pub(crate) const EXIT_NOT_FOUND: i32 = 5;
+/// Exit code: a conflict: the object changed since it was read, or exists already.
+pub(crate) const EXIT_CONFLICT: i32 = 6;
 
 /// A platform command's failure.
 #[derive(Debug, thiserror::Error)]
@@ -38,9 +44,38 @@ pub(crate) enum PlatformError {
     /// The platform answered with an error.
     #[error("{0}")]
     Api(Box<ApiError>),
+    /// The named object (an installation, a compute) does not exist.
+    #[error("{0}")]
+    NotFound(String),
+    /// A statement ran and failed (or was cancelled): the engine's or the platform's error.
+    #[error("{0}")]
+    Statement(Box<StatementError>),
     /// Anything else (stdin unreadable, an answer missing a field).
     #[error("{0}")]
     Other(String),
+}
+
+/// A statement's failure as `GET /statements/{id}` reports it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct StatementError {
+    /// The statement's id (`stmt_...`).
+    pub(crate) id: String,
+    /// `error.class`, e.g. `TABLE_OR_VIEW_NOT_FOUND`; `CANCELLED` for a cancelled statement.
+    pub(crate) class: String,
+    /// `error.sqlstate`, when known.
+    pub(crate) sqlstate: Option<String>,
+    /// `error.message`.
+    pub(crate) message: String,
+}
+
+impl std::fmt::Display for StatementError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "[{}] {}", self.class, self.message)?;
+        if let Some(state) = &self.sqlstate {
+            write!(f, " SQLSTATE: {state}")?;
+        }
+        write!(f, "\nstatement: {}", self.id)
+    }
 }
 
 impl PlatformError {
@@ -51,9 +86,65 @@ impl PlatformError {
                 EXIT_USAGE
             }
             Self::Auth(_) => EXIT_AUTH,
-            Self::Api(e) if matches!(e.status, 401 | 403) => EXIT_AUTH,
-            Self::Store(_) | Self::Http(_) | Self::Api(_) | Self::Other(_) => EXIT_FAILED,
+            Self::NotFound(_) => EXIT_NOT_FOUND,
+            Self::Api(e) => match e.status {
+                401 | 403 => EXIT_AUTH,
+                404 => EXIT_NOT_FOUND,
+                409 | 412 => EXIT_CONFLICT,
+                429 => EXIT_NOT_RUN,
+                _ => EXIT_FAILED,
+            },
+            Self::Store(_) | Self::Http(_) | Self::Statement(_) | Self::Other(_) => EXIT_FAILED,
         }
+    }
+
+    /// The `--json` form of the error (one object, for stderr):
+    /// `{"error": {"code", "class", "sqlstate", "message", "hint", "request_id"}}`; a field nobody knows is null.
+    pub(crate) fn to_json(&self) -> Value {
+        let (code, class, sqlstate, message, hint, request_id) = match self {
+            Self::Api(e) => (
+                e.code.clone(),
+                e.class.clone(),
+                e.sqlstate.clone(),
+                e.message.clone(),
+                e.hint.clone(),
+                e.request_id.clone(),
+            ),
+            Self::Statement(e) => (
+                Some("statement_failed".to_owned()),
+                Some(e.class.clone()),
+                e.sqlstate.clone(),
+                e.message.clone(),
+                None,
+                None,
+            ),
+            other => {
+                let code = match other {
+                    Self::Usage(_)
+                    | Self::Store(StoreError::Storage(_) | StoreError::HostMissing) => "usage",
+                    Self::Auth(_) => "unauthenticated",
+                    Self::NotFound(_) => "not_found",
+                    Self::Http(_) => "unreachable",
+                    _ => "failed",
+                };
+                (
+                    Some(code.to_owned()),
+                    None,
+                    None,
+                    other.to_string(),
+                    None,
+                    None,
+                )
+            }
+        };
+        serde_json::json!({"error": {
+            "code": code,
+            "class": class,
+            "sqlstate": sqlstate,
+            "message": message,
+            "hint": hint,
+            "request_id": request_id,
+        }})
     }
 }
 
@@ -66,6 +157,8 @@ pub(crate) struct ApiError {
     pub(crate) code: Option<String>,
     /// `error.class`, e.g. `KRISHIV_AUTHORIZATION_PENDING`.
     pub(crate) class: Option<String>,
+    /// `error.sqlstate`, when the platform names one.
+    pub(crate) sqlstate: Option<String>,
     /// `error.message`, or a few words when the body is not platformd's error shape.
     pub(crate) message: String,
     /// `error.hint`.
@@ -89,6 +182,7 @@ impl ApiError {
             status: resp.status,
             code: field("code"),
             class: field("class"),
+            sqlstate: field("sqlstate"),
             message,
             hint: field("hint"),
             // The platform names the request in the body (`support_id`); a proxy may only set the header.
@@ -188,13 +282,22 @@ pub(crate) fn profile_name(flag: Option<&str>) -> String {
         .unwrap_or_else(|| "default".to_owned())
 }
 
-/// Prints `result`'s error (if any) on `err` and returns the exit code.
-pub(crate) fn finish(result: Result<(), PlatformError>, command: &str, err: &mut dyn Write) -> i32 {
+/// Prints `result`'s error (if any) on `err`, as one JSON object when `json`, and returns the exit code.
+pub(crate) fn finish(
+    result: Result<(), PlatformError>,
+    command: &str,
+    json: bool,
+    err: &mut dyn Write,
+) -> i32 {
     match result {
         Ok(()) => 0,
         Err(e) => {
             // A closed stderr leaves only the exit code to report the failure.
-            let _ = writeln!(err, "krishiv {command}: {e}");
+            let _ = if json {
+                writeln!(err, "{}", e.to_json())
+            } else {
+                writeln!(err, "krishiv {command}: {e}")
+            };
             e.exit_code()
         }
     }

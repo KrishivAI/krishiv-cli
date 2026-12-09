@@ -41,7 +41,7 @@ pub fn run_whoami(args: &WhoamiArgs) -> i32 {
     let mut out = std::io::stdout().lock();
     let mut err = std::io::stderr().lock();
     let result = whoami(args, &StoreEnv::from_process(), &mut out);
-    api::finish(result, "whoami", &mut err)
+    api::finish(result, "whoami", args.json, &mut err)
 }
 
 /// Runs `krishiv logout`; the process exit code.
@@ -49,7 +49,7 @@ pub fn run_logout(args: &LogoutArgs) -> i32 {
     let mut out = std::io::stdout().lock();
     let mut err = std::io::stderr().lock();
     let result = logout(args, &StoreEnv::from_process(), &mut out, &mut err);
-    api::finish(result, "logout", &mut err)
+    api::finish(result, "logout", false, &mut err)
 }
 
 /// `whoami` over `env`, printing to `out`.
@@ -222,7 +222,7 @@ mod tests {
         let mut out = Vec::new();
         let mut err = Vec::new();
         let result = whoami(args, env, &mut out);
-        let code = api::finish(result, "whoami", &mut err);
+        let code = api::finish(result, "whoami", args.json, &mut err);
         (
             code,
             String::from_utf8(out).unwrap(),
@@ -318,7 +318,7 @@ mod tests {
         let mut out = Vec::new();
         let mut err = Vec::new();
         let result = logout(&LogoutArgs { profile: None }, env, &mut out, &mut err);
-        let code = api::finish(result, "logout", &mut err);
+        let code = api::finish(result, "logout", false, &mut err);
         (
             code,
             String::from_utf8(out).unwrap(),
