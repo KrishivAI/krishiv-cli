@@ -519,9 +519,18 @@ mod tests {
                     .map(|(_, v)| std::ffi::OsString::from(v))
             }
         };
-        assert_eq!(home_from(vars(&[("HOME", "/h"), ("USERPROFILE", "C:\\u")])), Some(PathBuf::from("/h")));
-        assert_eq!(home_from(vars(&[("USERPROFILE", "C:\\u")])), Some(PathBuf::from("C:\\u")));
-        assert_eq!(home_from(vars(&[("HOME", ""), ("USERPROFILE", "C:\\u")])), Some(PathBuf::from("C:\\u")));
+        assert_eq!(
+            home_from(vars(&[("HOME", "/h"), ("USERPROFILE", "C:\\u")])),
+            Some(PathBuf::from("/h"))
+        );
+        assert_eq!(
+            home_from(vars(&[("USERPROFILE", "C:\\u")])),
+            Some(PathBuf::from("C:\\u"))
+        );
+        assert_eq!(
+            home_from(vars(&[("HOME", ""), ("USERPROFILE", "C:\\u")])),
+            Some(PathBuf::from("C:\\u"))
+        );
         assert_eq!(home_from(vars(&[])), None);
     }
 
