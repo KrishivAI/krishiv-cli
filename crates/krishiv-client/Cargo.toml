@@ -28,5 +28,9 @@ tempfile.workspace = true
 default = ["commands"]
 commands = ["dep:clap"]
 
+[[example]]
+name = "krishiv"
+required-features = ["commands"]
+
 [lints]
 workspace = true
