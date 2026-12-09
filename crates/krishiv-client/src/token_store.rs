@@ -197,7 +197,7 @@ fn write_file(path: &Path, all: &BTreeMap<String, StoredToken>) -> Result<(), St
     let text = serde_json::to_string_pretty(&Value::Object(doc))
         .map_err(|e| StoreError::Malformed(path.to_owned(), e.to_string()))?;
     if let Some(dir) = path.parent() {
-        fs::create_dir_all(dir).map_err(io)?;
+        create_private_dir(dir).map_err(io)?;
     }
     // Write a private sibling first and rename it over, so the token is never readable by others
     // and a crash leaves the old file whole.
@@ -207,6 +207,24 @@ fn write_file(path: &Path, all: &BTreeMap<String, StoredToken>) -> Result<(), St
     file.sync_all().map_err(io)?;
     drop(file);
     fs::rename(&tmp, path).map_err(io)
+}
+
+/// Creates the folder of the credentials file; one this creates is readable by its owner only (0700).
+#[cfg(unix)]
+fn create_private_dir(dir: &Path) -> std::io::Result<()> {
+    use std::os::unix::fs::DirBuilderExt as _;
+    if dir.is_dir() {
+        return Ok(());
+    }
+    fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(dir)
+}
+
+#[cfg(not(unix))]
+fn create_private_dir(dir: &Path) -> std::io::Result<()> {
+    fs::create_dir_all(dir)
 }
 
 #[cfg(unix)]

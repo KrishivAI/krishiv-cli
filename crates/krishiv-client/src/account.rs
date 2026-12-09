@@ -11,12 +11,12 @@ use std::io::Write;
 
 use serde_json::json;
 
-use super::api::{self, ApiError, PlatformError, client_for, get_me, profile_name};
-use super::token_store::{StoreEnv, TokenSource};
+use crate::api::{self, ApiError, PlatformError, client_for, get_me, profile_name};
+use crate::token_store::{StoreEnv, TokenSource};
 
 /// `krishiv whoami`.
 #[derive(Debug, clap::Args)]
-pub(crate) struct WhoamiArgs {
+pub struct WhoamiArgs {
     /// The profile (default `KRISHIV_PROFILE`, else `default`).
     #[arg(long)]
     pub(crate) profile: Option<String>,
@@ -30,14 +30,14 @@ pub(crate) struct WhoamiArgs {
 
 /// `krishiv logout`.
 #[derive(Debug, clap::Args)]
-pub(crate) struct LogoutArgs {
+pub struct LogoutArgs {
     /// The profile (default `KRISHIV_PROFILE`, else `default`).
     #[arg(long)]
     pub(crate) profile: Option<String>,
 }
 
 /// Runs `krishiv whoami`; the process exit code.
-pub(crate) fn run_whoami(args: &WhoamiArgs) -> i32 {
+pub fn run_whoami(args: &WhoamiArgs) -> i32 {
     let mut out = std::io::stdout().lock();
     let mut err = std::io::stderr().lock();
     let result = whoami(args, &StoreEnv::from_process(), &mut out);
@@ -45,7 +45,7 @@ pub(crate) fn run_whoami(args: &WhoamiArgs) -> i32 {
 }
 
 /// Runs `krishiv logout`; the process exit code.
-pub(crate) fn run_logout(args: &LogoutArgs) -> i32 {
+pub fn run_logout(args: &LogoutArgs) -> i32 {
     let mut out = std::io::stdout().lock();
     let mut err = std::io::stderr().lock();
     let result = logout(args, &StoreEnv::from_process(), &mut out, &mut err);
@@ -181,10 +181,10 @@ pub(crate) fn logout(
 
 #[cfg(test)]
 mod tests {
-    use super::super::api::EXIT_AUTH;
-    use super::super::fake::{Fake, Reply};
-    use super::super::token_store::StoredToken;
     use super::*;
+    use crate::api::EXIT_AUTH;
+    use crate::fake::{Fake, Reply};
+    use crate::token_store::StoredToken;
 
     fn signed_in(dir: &std::path::Path, host: &str, expires_at: Option<&str>) -> StoreEnv {
         let env = StoreEnv {

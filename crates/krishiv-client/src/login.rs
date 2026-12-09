@@ -14,15 +14,15 @@ use std::time::{Duration, SystemTime};
 
 use serde_json::{Value, json};
 
-use super::api::{
+use crate::api::{
     self, ApiError, PlatformError, clean, client_for, get_me, json_ok, missing, profile_name,
 };
-use super::http::Client;
-use super::token_store::{StoreEnv, StoredToken};
+use crate::http::Client;
+use crate::token_store::{StoreEnv, StoredToken};
 
 /// `krishiv login`.
 #[derive(Debug, clap::Args)]
-pub(crate) struct LoginArgs {
+pub struct LoginArgs {
     /// The platform: `https://host[:port]`, a bare host (https), or `http://` to a loopback host.
     /// Default: `KRISHIV_HOST`, else the profile's host.
     pub(crate) host: Option<String>,
@@ -59,7 +59,7 @@ impl std::fmt::Debug for Io<'_> {
 }
 
 /// Runs `krishiv login`; the process exit code.
-pub(crate) fn run(args: &LoginArgs) -> i32 {
+pub fn run(args: &LoginArgs) -> i32 {
     let stdout = std::io::stdout();
     let stderr = std::io::stderr();
     let stdin = std::io::stdin();
@@ -306,9 +306,9 @@ fn not_ready(client: &Client) -> PlatformError {
 
 #[cfg(test)]
 mod tests {
-    use super::super::api::{EXIT_AUTH, EXIT_USAGE};
-    use super::super::fake::{Fake, Reply};
     use super::*;
+    use crate::api::{EXIT_AUTH, EXIT_USAGE};
+    use crate::fake::{Fake, Reply};
 
     fn device_reply(complete: bool) -> Reply {
         let mut body = json!({

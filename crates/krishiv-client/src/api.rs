@@ -7,8 +7,8 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde_json::Value;
 
-use super::http::{BaseUrl, Client, HttpError, Response};
-use super::token_store::StoreError;
+use crate::http::{BaseUrl, Client, HttpError, Response};
+use crate::token_store::StoreError;
 
 /// How long one request to platformd may take.
 pub(crate) const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
@@ -91,7 +91,8 @@ impl ApiError {
             class: field("class"),
             message,
             hint: field("hint"),
-            request_id: resp.header("x-request-id").map(clean),
+            // The platform names the request in the body (`support_id`); a proxy may only set the header.
+            request_id: field("support_id").or_else(|| resp.header("x-request-id").map(clean)),
         }
     }
 }

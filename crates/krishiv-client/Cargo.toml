@@ -13,6 +13,20 @@ keywords = ["krishiv", "spark", "cli", "client"]
 categories = ["api-bindings", "command-line-utilities"]
 
 [dependencies]
+clap = { workspace = true, optional = true }
+rustls.workspace = true
+rustls-platform-verifier.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+rcgen.workspace = true
+tempfile.workspace = true
+
+[features]
+# The command library (`login`, `whoami`, `logout` and their flags) for a binary built with clap.
+default = ["commands"]
+commands = ["dep:clap"]
 
 [lints]
 workspace = true

@@ -1,0 +1,157 @@
+// SPDX-License-Identifier: Apache-2.0
+//! The client against its pinned copy of the platform's `openapi.json` (`openapi/openapi.json`): every route it
+//! calls exists with the method it uses, every field it sends is in the request schema, and every field it reads
+//! is in the answer's schema. A new pin that renames or drops one of them fails here before a user sees it.
+
+#![expect(
+    clippy::panic,
+    reason = "a test helper fails the test with the document's problem"
+)]
+
+use serde_json::Value;
+
+/// The pinned document.
+const DOC: &str = include_str!("../openapi/openapi.json");
+
+/// One call of the client: route, method, request schema and the fields it sends, answer schema and the fields
+/// it reads.
+struct Call {
+    path: &'static str,
+    method: &'static str,
+    request: Option<(&'static str, &'static [&'static str])>,
+    answer: Option<(&'static str, &'static [&'static str])>,
+}
+
+const CALLS: &[Call] = &[
+    Call {
+        path: "/api/v1/auth/device",
+        method: "post",
+        request: Some(("DeviceStart", &["client_name"])),
+        answer: Some((
+            "DeviceCode",
+            &[
+                "device_code",
+                "user_code",
+                "verification_uri",
+                "expires_in",
+                "interval",
+            ],
+        )),
+    },
+    Call {
+        path: "/api/v1/auth/token",
+        method: "post",
+        request: Some(("TokenRequest", &["grant_type", "device_code"])),
+        answer: Some(("IssuedToken", &["access_token", "token_type", "expires_in"])),
+    },
+    Call {
+        path: "/api/v1/me",
+        method: "get",
+        request: None,
+        answer: Some(("Me", &["id", "name", "email", "organization_admin"])),
+    },
+    Call {
+        path: "/api/v1/me/tokens/current",
+        method: "delete",
+        request: None,
+        answer: None,
+    },
+];
+
+/// The fields of an error answer the client reads (`{"error": {...}}`).
+const ERROR_FIELDS: &[&str] = &["code", "class", "message", "hint", "support_id"];
+
+fn doc() -> Value {
+    serde_json::from_str(DOC).unwrap_or_else(|e| panic!("openapi.json does not parse: {e}"))
+}
+
+fn schema_ref(schema: &Value) -> Option<&str> {
+    schema.get("$ref")?.as_str()?.rsplit('/').next()
+}
+
+fn properties<'a>(doc: &'a Value, name: &str) -> &'a serde_json::Map<String, Value> {
+    doc["components"]["schemas"][name]["properties"]
+        .as_object()
+        .unwrap_or_else(|| panic!("schema {name} has no properties"))
+}
+
+#[test]
+fn every_call_matches_the_pinned_document() {
+    let doc = doc();
+    for call in CALLS {
+        let op = &doc["paths"][call.path][call.method];
+        assert!(
+            op.is_object(),
+            "{} {} is not in openapi.json",
+            call.method,
+            call.path
+        );
+        if let Some((name, sent)) = call.request {
+            let schema = &op["requestBody"]["content"]["application/json"]["schema"];
+            assert_eq!(
+                schema_ref(schema),
+                Some(name),
+                "request schema of {}",
+                call.path
+            );
+            let props = properties(&doc, name);
+            for field in sent {
+                assert!(props.contains_key(*field), "{name} has no field {field}");
+            }
+        }
+        if let Some((name, read)) = call.answer {
+            let schema = &op["responses"]["200"]["content"]["application/json"]["schema"];
+            assert_eq!(
+                schema_ref(schema),
+                Some(name),
+                "answer schema of {}",
+                call.path
+            );
+            let props = properties(&doc, name);
+            for field in read {
+                assert!(props.contains_key(*field), "{name} has no field {field}");
+            }
+        } else {
+            assert!(
+                op["responses"]["204"].is_object(),
+                "{} answers 204",
+                call.path
+            );
+        }
+        let default = &op["responses"]["default"]["content"]["application/json"]["schema"];
+        assert_eq!(
+            schema_ref(default),
+            Some("ErrorEnvelope"),
+            "error answer of {}",
+            call.path
+        );
+    }
+}
+
+#[test]
+fn the_error_fields_the_client_reads_are_in_the_error_body() {
+    let doc = doc();
+    let envelope = properties(&doc, "ErrorEnvelope");
+    assert_eq!(
+        envelope.get("error").and_then(schema_ref),
+        Some("ErrorBody")
+    );
+    let body = properties(&doc, "ErrorBody");
+    for field in ERROR_FIELDS {
+        assert!(body.contains_key(*field), "ErrorBody has no field {field}");
+    }
+}
+
+#[test]
+fn the_token_request_names_the_device_grant() {
+    let doc = doc();
+    let grant = &properties(&doc, "TokenRequest")["grant_type"];
+    assert_eq!(schema_ref(grant), Some("GrantType"));
+    let values = doc["components"]["schemas"]["GrantType"]["enum"]
+        .as_array()
+        .unwrap_or_else(|| panic!("GrantType is not an enum"));
+    assert!(
+        values.iter().any(|v| v == "device_code"),
+        "GrantType has no device_code: {values:?}"
+    );
+}
