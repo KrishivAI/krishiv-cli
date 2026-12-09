@@ -3,9 +3,11 @@
 //!
 //! Order: `KRISHIV_TOKEN` (with `KRISHIV_HOST`) signs a CI job in with no file; otherwise the
 //! token of the profile is read from the credentials file, `~/.krishiv/credentials.json`
-//! (`KRISHIV_CREDENTIALS` moves it), mode 0600. The file is never chosen silently: `login`
-//! announces it on stderr. A credentials file readable by others is refused with the `chmod` to
-//! run. `KRISHIV_TOKEN_STORAGE=keychain` asks for the operating system's key store, which this
+//! (`KRISHIV_CREDENTIALS` moves it). On Unix the file is mode 0600 in a 0700 folder, and a
+//! credentials file readable by others is refused with the `chmod` to run. On Windows the file has no
+//! access list of its own: it is protected only by the default access of the user's profile folder
+//! (`%USERPROFILE%`), which is where it lives unless `KRISHIV_CREDENTIALS` moves it. The file is never
+//! chosen silently: `login` announces it on stderr. `KRISHIV_TOKEN_STORAGE=keychain` asks for the operating system's key store, which this
 //! build does not have yet: that is an error, never a quiet fall back to the file.
 
 use std::collections::BTreeMap;
@@ -15,8 +17,8 @@ use std::path::{Path, PathBuf};
 
 use serde_json::{Map, Value};
 
-/// A token and the platform it was issued by.
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// A token and the platform it was issued by. Its `Debug` leaves the token out.
+#[derive(Clone, PartialEq, Eq)]
 pub(crate) struct StoredToken {
     /// The platform's address, e.g. `https://krishiv.example.com`.
     pub(crate) host: String,
@@ -24,6 +26,16 @@ pub(crate) struct StoredToken {
     pub(crate) token: String,
     /// When the token stops working, RFC 3339 UTC, if the server said.
     pub(crate) expires_at: Option<String>,
+}
+
+impl std::fmt::Debug for StoredToken {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("StoredToken")
+            .field("host", &self.host)
+            .field("token", &"<redacted>")
+            .field("expires_at", &self.expires_at)
+            .finish()
+    }
 }
 
 /// Where a token was found, for `whoami --show-source`.
@@ -47,6 +59,12 @@ pub(crate) enum StoreError {
     /// Reading or writing the file failed.
     #[error("{path}: {err}", path = .0.display(), err = .1)]
     Io(PathBuf, #[source] std::io::Error),
+    /// A newer `krishiv` wrote the file in a layout this one does not know.
+    #[error(
+        "{path} was written by a newer krishiv (credentials file version {version}); use that version, or move the file away",
+        path = .0.display(), version = .1
+    )]
+    Newer(PathBuf, u64),
     /// The file is not the JSON this CLI writes.
     #[error("{path} is not a credentials file: {reason}", path = .0.display(), reason = .1)]
     Malformed(PathBuf, String),
@@ -63,8 +81,9 @@ pub(crate) enum StoreError {
     NoHome,
 }
 
-/// The environment the store reads, passed in so tests do not touch the process environment.
-#[derive(Debug, Clone, Default)]
+/// The environment the store reads, passed in so tests do not touch the process environment. Its `Debug`
+/// leaves `KRISHIV_TOKEN` out.
+#[derive(Clone, Default)]
 pub(crate) struct StoreEnv {
     /// `KRISHIV_TOKEN`.
     pub(crate) token: Option<String>,
@@ -78,6 +97,18 @@ pub(crate) struct StoreEnv {
     pub(crate) home: Option<PathBuf>,
 }
 
+impl std::fmt::Debug for StoreEnv {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("StoreEnv")
+            .field("token", &self.token.as_ref().map(|_| "<redacted>"))
+            .field("host", &self.host)
+            .field("storage", &self.storage)
+            .field("credentials", &self.credentials)
+            .field("home", &self.home)
+            .finish()
+    }
+}
+
 impl StoreEnv {
     /// The process environment.
     pub(crate) fn from_process() -> Self {
@@ -87,9 +118,8 @@ impl StoreEnv {
             host: var("KRISHIV_HOST"),
             storage: var("KRISHIV_TOKEN_STORAGE"),
             credentials: var("KRISHIV_CREDENTIALS").map(PathBuf::from),
-            home: std::env::var_os("HOME")
-                .filter(|h| !h.is_empty())
-                .map(PathBuf::from),
+            // Windows sets USERPROFILE, not HOME.
+            home: home_from(|name| std::env::var_os(name)),
         }
     }
 
@@ -127,9 +157,25 @@ impl StoreEnv {
         Ok(all.remove(profile).map(|t| (t, TokenSource::File(path))))
     }
 
+    /// Checks, before a token is issued, that `save` can work: the storage is a file, the file (if any) is
+    /// readable, private and of a known version, and its folder can be written. Returns the path.
+    pub(crate) fn prepare(&self) -> Result<PathBuf, StoreError> {
+        let path = self.credentials_path()?;
+        read_file(&path)?;
+        let io = |e| StoreError::Io(path.clone(), e);
+        if let Some(dir) = path.parent() {
+            create_private_dir(dir).map_err(io)?;
+        }
+        let probe = temp_path(&path);
+        open_private(&probe).map_err(io)?;
+        fs::remove_file(&probe).map_err(io)?;
+        Ok(path)
+    }
+
     /// Store `token` for `profile`, creating the file with mode 0600; returns the path written.
     pub(crate) fn save(&self, profile: &str, token: StoredToken) -> Result<PathBuf, StoreError> {
         let path = self.credentials_path()?;
+        let _lock = lock(&path)?;
         let mut all = read_file(&path)?;
         all.insert(profile.to_owned(), token);
         write_file(&path, &all)?;
@@ -139,6 +185,7 @@ impl StoreEnv {
     /// Forget the token of `profile`; returns the one removed, if there was one.
     pub(crate) fn remove(&self, profile: &str) -> Result<Option<StoredToken>, StoreError> {
         let path = self.credentials_path()?;
+        let _lock = lock(&path)?;
         let mut all = read_file(&path)?;
         let removed = all.remove(profile);
         if removed.is_some() {
@@ -157,6 +204,15 @@ fn read_file(path: &Path) -> Result<BTreeMap<String, StoredToken>, StoreError> {
     check_private(path)?;
     let malformed = |reason: &str| StoreError::Malformed(path.to_owned(), reason.to_owned());
     let doc: Value = serde_json::from_str(&text).map_err(|e| malformed(&e.to_string()))?;
+    // A missing version is version 1; a later one is refused, so its profiles are never rewritten away.
+    match doc.get("version") {
+        None => {}
+        Some(v) => match v.as_u64() {
+            Some(1) => {}
+            Some(n) if n > 1 => return Err(StoreError::Newer(path.to_owned(), n)),
+            _ => return Err(malformed("`version` is not 1")),
+        },
+    }
     let profiles = doc
         .get("profiles")
         .and_then(Value::as_object)
@@ -201,12 +257,48 @@ fn write_file(path: &Path, all: &BTreeMap<String, StoredToken>) -> Result<(), St
     }
     // Write a private sibling first and rename it over, so the token is never readable by others
     // and a crash leaves the old file whole.
-    let tmp = path.with_extension("json.tmp");
+    let tmp = temp_path(path);
     let mut file = open_private(&tmp).map_err(io)?;
     file.write_all(text.as_bytes()).map_err(io)?;
     file.sync_all().map_err(io)?;
     drop(file);
     fs::rename(&tmp, path).map_err(io)
+}
+
+/// The home folder: `HOME`, else `USERPROFILE` (Windows sets that, not `HOME`).
+fn home_from(var: impl Fn(&str) -> Option<std::ffi::OsString>) -> Option<PathBuf> {
+    ["HOME", "USERPROFILE"]
+        .iter()
+        .find_map(|name| var(name).filter(|h| !h.is_empty()))
+        .map(PathBuf::from)
+}
+
+/// Holds `<path>.lock` exclusively while a command reads, changes and writes the file, so two commands at
+/// once never lose each other's profile. The lock ends when the returned file is dropped.
+fn lock(path: &Path) -> Result<fs::File, StoreError> {
+    let io = |e| StoreError::Io(path.to_owned(), e);
+    if let Some(dir) = path.parent() {
+        create_private_dir(dir).map_err(io)?;
+    }
+    let mut name = path.file_name().unwrap_or_default().to_os_string();
+    name.push(".lock");
+    let mut options = fs::OpenOptions::new();
+    options.write(true).create(true).truncate(false);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        options.mode(0o600);
+    }
+    let file = options.open(path.with_file_name(name)).map_err(io)?;
+    file.lock().map_err(io)?;
+    Ok(file)
+}
+
+/// A sibling of `path` private to this process, so two commands writing at once never share it.
+fn temp_path(path: &Path) -> PathBuf {
+    let mut name = path.file_name().unwrap_or_default().to_os_string();
+    name.push(format!(".{}.tmp", std::process::id()));
+    path.with_file_name(name)
 }
 
 /// Creates the folder of the credentials file; one this creates is readable by its owner only (0700).
@@ -360,6 +452,104 @@ mod tests {
             .map(|e| e.to_string())
             .unwrap_or_default();
         assert!(err.contains("has no host or token"), "{err}");
+        Ok(())
+    }
+
+    #[test]
+    fn a_newer_file_is_refused_and_left_alone() -> Result<(), StoreError> {
+        let dir = tempfile::tempdir().map_err(|e| StoreError::Io(PathBuf::new(), e))?;
+        let env = env(dir.path());
+        let path = env.save("default", token("kcli_a"))?;
+        let newer = "{\"version\": 2, \"profiles\": {}, \"keyring\": {}}";
+        fs::write(&path, newer).map_err(|e| StoreError::Io(path.clone(), e))?;
+        assert!(matches!(env.load("default"), Err(StoreError::Newer(_, 2))));
+        assert!(matches!(
+            env.save("default", token("kcli_b")),
+            Err(StoreError::Newer(_, 2))
+        ));
+        assert!(matches!(env.prepare(), Err(StoreError::Newer(_, 2))));
+        let kept = fs::read_to_string(&path).map_err(|e| StoreError::Io(path.clone(), e))?;
+        assert_eq!(kept, newer);
+        // No version at all is version 1.
+        fs::write(&path, "{\"profiles\": {}}").map_err(|e| StoreError::Io(path.clone(), e))?;
+        assert_eq!(env.load("default")?, None);
+        Ok(())
+    }
+
+    #[test]
+    fn prepare_checks_the_store_without_writing_a_token() -> Result<(), StoreError> {
+        let dir = tempfile::tempdir().map_err(|e| StoreError::Io(PathBuf::new(), e))?;
+        let env = env(dir.path());
+        let path = env.prepare()?;
+        assert_eq!(path, dir.path().join(".krishiv/credentials.json"));
+        assert!(!path.exists());
+        let leftovers = fs::read_dir(dir.path().join(".krishiv"))
+            .map_err(|e| StoreError::Io(path.clone(), e))?
+            .count();
+        assert_eq!(leftovers, 0);
+        assert!(matches!(
+            StoreEnv::default().prepare(),
+            Err(StoreError::NoHome)
+        ));
+        let keychain = StoreEnv {
+            storage: Some("keychain".into()),
+            ..env.clone()
+        };
+        assert!(matches!(keychain.prepare(), Err(StoreError::Storage(_))));
+        Ok(())
+    }
+
+    #[test]
+    fn debug_never_shows_a_token() {
+        let env = StoreEnv {
+            token: Some("kcli_secret".into()),
+            ..StoreEnv::default()
+        };
+        let text = format!("{env:?} {:?}", token("kcli_secret"));
+        assert!(!text.contains("kcli_secret"), "{text}");
+        assert!(text.contains("<redacted>"), "{text}");
+    }
+
+    #[test]
+    fn home_falls_back_to_userprofile() {
+        let vars = |set: &'static [(&'static str, &'static str)]| {
+            move |name: &str| {
+                set.iter()
+                    .find(|(n, _)| *n == name)
+                    .map(|(_, v)| std::ffi::OsString::from(v))
+            }
+        };
+        assert_eq!(
+            home_from(vars(&[("HOME", "/h"), ("USERPROFILE", "C:\\u")])),
+            Some(PathBuf::from("/h"))
+        );
+        assert_eq!(
+            home_from(vars(&[("USERPROFILE", "C:\\u")])),
+            Some(PathBuf::from("C:\\u"))
+        );
+        assert_eq!(
+            home_from(vars(&[("HOME", ""), ("USERPROFILE", "C:\\u")])),
+            Some(PathBuf::from("C:\\u"))
+        );
+        assert_eq!(home_from(vars(&[])), None);
+    }
+
+    #[test]
+    fn concurrent_writers_keep_every_profile() -> Result<(), StoreError> {
+        let dir = tempfile::tempdir().map_err(|e| StoreError::Io(PathBuf::new(), e))?;
+        let env = env(dir.path());
+        std::thread::scope(|s| {
+            for i in 0..8 {
+                let env = env.clone();
+                s.spawn(move || env.save(&format!("p{i}"), token(&format!("kcli_{i}"))));
+            }
+        });
+        for i in 0..8 {
+            assert_eq!(
+                env.load(&format!("p{i}"))?.map(|(t, _)| t.token),
+                Some(format!("kcli_{i}"))
+            );
+        }
         Ok(())
     }
 }

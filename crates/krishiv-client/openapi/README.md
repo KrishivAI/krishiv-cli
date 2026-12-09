@@ -1,6 +1,14 @@
-# Pinned platform API
+# Pinned platform API (the client's subset)
 
-`openapi.json` is a verbatim copy of the Krishiv platform's API document (Apache-2.0), pinned at platform commit
-`ed75d2349` (git blob `60cdcc6f7c8e15c61513891606fc334a62031ef2`). `tests/openapi_contract.rs` checks every route
-and field the client uses against it. To move the pin: copy the new document here, update this file, and run
-`cargo test -p krishiv-client --test openapi_contract`.
+`openapi.json` holds the part of the Krishiv platform's API document that this client uses: the operations it
+calls and the schemas they reference, with descriptions, summaries and annotations removed. `trim.py` writes it
+from the platform's full document:
+
+```text
+python3 trim.py <platform openapi.json> openapi.json "post /api/v1/auth/device" "post /api/v1/auth/token" \
+  "get /api/v1/me" "delete /api/v1/me/tokens/current"
+```
+
+`tests/openapi_contract.rs` checks every route and field the client uses against it, and that the file holds
+nothing else. To move the pin, or to add a route the client starts to call: run `trim.py` with the operations
+listed in the test's `CALLS`, then `cargo test -p krishiv-client --test openapi_contract`.

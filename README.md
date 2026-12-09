@@ -9,19 +9,19 @@ This repository holds:
 |---|---|
 | [`krishiv-client`](crates/krishiv-client) | The client library: device login, a token store and typed requests to the platform API. |
 
-## Install
+## Use
 
-The commands come with the `krishiv` binary of the engine; there is nothing extra to install. Follow the
-[engine's install guide](https://github.com/KrishivAI/krishiv-engine#install), then:
+`krishiv-client` is a library: the `krishiv` binary of the engine is to take these commands from it. Until it
+does, try them with the crate's example binary (`cargo run --example krishiv -- <command>`):
 
 ```text
-krishiv login --url https://platform.example.com   # opens the device login: confirm the code in a browser
+krishiv login https://platform.example.com   # device login: approve the code in the platform's console
 krishiv whoami
-krishiv sql -c 'select 1' --compute dev
-krishiv logout
+krishiv logout                               # revokes the token on the platform, then forgets it here
 ```
 
-`krishiv platform init`, `status`, `start` and `stop` set up and run a platform on one machine.
+Exit codes: 0 done, 1 failed, 2 usage, 3 not run (a rate limit or quota), 4 not signed in or denied, 5 not
+found, 6 conflict. With `--json`, an error is one JSON object on stderr. Known limit: no HTTP(S) proxy support yet.
 
 ## Building
 

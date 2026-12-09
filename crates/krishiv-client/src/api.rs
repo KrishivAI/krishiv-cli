@@ -92,6 +92,7 @@ impl PlatformError {
                 404 => EXIT_NOT_FOUND,
                 409 | 412 => EXIT_CONFLICT,
                 429 => EXIT_NOT_RUN,
+                _ if e.code.as_deref() == Some("quota_exceeded") => EXIT_NOT_RUN,
                 _ => EXIT_FAILED,
             },
             Self::Store(_) | Self::Http(_) | Self::Statement(_) | Self::Other(_) => EXIT_FAILED,
@@ -207,9 +208,15 @@ impl std::fmt::Display for ApiError {
     }
 }
 
-/// Text from the server without control characters, so it cannot drive the terminal.
+/// Text from the server without control characters or the bidirectional formatting characters (U+061C,
+/// U+200E-U+200F, U+202A-U+202E, U+2066-U+2069), so it cannot drive the terminal or reorder a printed link.
 pub(crate) fn clean(text: &str) -> String {
-    text.chars().filter(|c| !c.is_control()).collect()
+    text.chars()
+        .filter(|c| {
+            !c.is_control()
+                && !matches!(c, '\u{061C}' | '\u{200E}' | '\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}')
+        })
+        .collect()
 }
 
 /// The signed-in principal, from `GET /api/v1/me`.
@@ -379,6 +386,81 @@ mod tests {
         let denied = ApiError { status: 403, ..e };
         assert_eq!(PlatformError::Api(Box::new(denied)).exit_code(), EXIT_AUTH);
         assert_eq!(PlatformError::Usage(String::new()).exit_code(), EXIT_USAGE);
+    }
+
+    #[test]
+    fn each_answer_has_its_exit_code() {
+        let api = |status: u16, code: Option<&str>| {
+            PlatformError::Api(Box::new(ApiError {
+                status,
+                code: code.map(str::to_owned),
+                class: None,
+                sqlstate: None,
+                message: "m".to_owned(),
+                hint: None,
+                request_id: None,
+            }))
+        };
+        for (e, want) in [
+            (api(401, None), EXIT_AUTH),
+            (api(403, None), EXIT_AUTH),
+            (api(404, None), EXIT_NOT_FOUND),
+            (api(409, Some("conflict")), EXIT_CONFLICT),
+            (api(412, None), EXIT_CONFLICT),
+            (api(429, None), EXIT_NOT_RUN),
+            (api(400, Some("quota_exceeded")), EXIT_NOT_RUN),
+            (api(500, None), EXIT_FAILED),
+            (PlatformError::Auth("x".to_owned()), EXIT_AUTH),
+            (PlatformError::Other("x".to_owned()), EXIT_FAILED),
+        ] {
+            assert_eq!(e.exit_code(), want, "{e:?}");
+        }
+    }
+
+    #[test]
+    fn json_errors_carry_every_field() {
+        let e = PlatformError::Api(Box::new(ApiError {
+            status: 404,
+            code: Some("not_found".to_owned()),
+            class: Some("KRISHIV_NO_SUCH_COMPUTE".to_owned()),
+            sqlstate: Some("42000".to_owned()),
+            message: "no compute `x`".to_owned(),
+            hint: Some("list them".to_owned()),
+            request_id: Some("0123".to_owned()),
+        }));
+        assert_eq!(
+            e.to_json(),
+            serde_json::json!({"error": {"code": "not_found", "class": "KRISHIV_NO_SUCH_COMPUTE",
+                "sqlstate": "42000", "message": "no compute `x`", "hint": "list them", "request_id": "0123"}})
+        );
+        let mut err = Vec::new();
+        assert_eq!(
+            finish(
+                Err(PlatformError::Usage("bad".to_owned())),
+                "whoami",
+                true,
+                &mut err
+            ),
+            EXIT_USAGE
+        );
+        let doc: Value = serde_json::from_slice(&err).unwrap();
+        assert_eq!(doc["error"]["code"], "usage");
+        assert_eq!(doc["error"]["message"], "bad");
+        assert!(doc["error"]["class"].is_null());
+        let mut err = Vec::new();
+        finish(
+            Err(PlatformError::Usage("bad".to_owned())),
+            "whoami",
+            false,
+            &mut err,
+        );
+        assert_eq!(String::from_utf8(err).unwrap(), "krishiv whoami: bad\n");
+    }
+
+    #[test]
+    fn clean_removes_bidirectional_overrides() {
+        assert_eq!(clean("ab\u{202E}cd\u{2066}e\u{200F}f"), "abcdef");
+        assert_eq!(clean("héllo 世界"), "héllo 世界");
     }
 
     #[test]

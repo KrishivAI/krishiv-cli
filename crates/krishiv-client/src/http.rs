@@ -8,7 +8,7 @@
 //! network in clear. No async runtime and no HTTP library: the default binary stays small.
 
 use std::io::{self, Read, Write};
-use std::net::{IpAddr, TcpStream, ToSocketAddrs};
+use std::net::{IpAddr, SocketAddr, TcpStream, ToSocketAddrs};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -51,6 +51,9 @@ pub(crate) enum HttpError {
     /// Reading or writing the connection failed (including a certificate the trust store refuses).
     #[error("talking to {0}: {1}")]
     Io(String, #[source] io::Error),
+    /// A token holds a space or control character, so it cannot be sent in a header.
+    #[error("the token holds a space or control character; sign in again")]
+    BadToken,
     /// The answer is not HTTP/1.x this client can read.
     #[error("{0} sent a response this client cannot read: {1}")]
     BadResponse(String, String),
@@ -82,6 +85,10 @@ impl BaseUrl {
     /// `https`). `http://` is refused unless the host is loopback.
     pub(crate) fn parse(text: &str) -> Result<Self, HttpError> {
         let bad = |why| HttpError::BadUrl(text.to_owned(), why);
+        // Written into the request line and `Host` header as it is: nothing that could end or split a line.
+        if text.chars().any(|c| c.is_control() || c.is_whitespace()) {
+            return Err(bad("a space or control character is not allowed"));
+        }
         let (tls, rest) = if let Some(rest) = text.strip_prefix("https://") {
             (true, rest)
         } else if let Some(rest) = text.strip_prefix("http://") {
@@ -246,6 +253,9 @@ impl Client {
             env!("CARGO_PKG_VERSION"),
         );
         if let Some(token) = bearer {
+            if token.is_empty() || token.chars().any(|c| c.is_control() || c.is_whitespace()) {
+                return Err(HttpError::BadToken);
+            }
             head.push_str(&format!("Authorization: Bearer {token}\r\n"));
         }
         for (name, value) in headers {
@@ -283,11 +293,30 @@ impl Client {
         let addrs = (self.base.host.as_str(), self.base.port)
             .to_socket_addrs()
             .map_err(fail)?;
+        self.connect_to(addrs)
+    }
+
+    /// Connects to the first of `addrs` that answers. Without TLS only loopback addresses are tried: the
+    /// name check in [`BaseUrl::parse`] is the early error, and this is the rule, since a name such as
+    /// `x.localhost` may be resolved by a DNS server to a remote machine.
+    fn connect_to(&self, addrs: impl Iterator<Item = SocketAddr>) -> Result<TcpStream, HttpError> {
+        let authority = self.base.authority();
+        let fail = |e| HttpError::Connect(authority.clone(), e);
         let mut last = io::Error::new(
             io::ErrorKind::NotFound,
             "the host name resolved to no address",
         );
         for addr in addrs {
+            if !self.base.tls && !addr.ip().is_loopback() {
+                last = io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    format!(
+                        "the name resolved to {}, not this machine; plain http:// goes only to a loopback address",
+                        addr.ip()
+                    ),
+                );
+                continue;
+            }
             match TcpStream::connect_timeout(&addr, self.timeout) {
                 Ok(tcp) => {
                     tcp.set_read_timeout(Some(self.timeout)).map_err(fail)?;
@@ -301,7 +330,9 @@ impl Client {
     }
 }
 
-/// Writes the request and reads until the server closes, at most [`MAX_RESPONSE_BYTES`].
+/// Writes the request and reads the answer, at most [`MAX_RESPONSE_BYTES`]: up to the end its framing gives
+/// (`Content-Length` or the last chunk), so a server that keeps the connection open costs nothing, else until
+/// the server closes.
 fn exchange(mut stream: impl Read + Write, request: &[u8]) -> io::Result<Vec<u8>> {
     stream.write_all(request)?;
     stream.flush()?;
@@ -318,15 +349,56 @@ fn exchange(mut stream: impl Read + Write, request: &[u8]) -> io::Result<Vec<u8>
                         "the response is too large",
                     ));
                 }
+                if framing(&raw) == Framing::Whole {
+                    break;
+                }
             }
-            // A TLS peer that closes without close_notify: what arrived is checked against the
-            // framing by `parse_response`, so a truncated body is still an error.
-            Err(e) if e.kind() == io::ErrorKind::UnexpectedEof && !raw.is_empty() => break,
+            // A TLS peer that closes without close_notify: accepted only when the framing shows the
+            // answer whole (it is not, or the loop would have ended); a body that runs to the end of the
+            // connection could have been cut by an attacker, so it is an error.
             Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
             Err(e) => return Err(e),
         }
     }
     Ok(raw)
+}
+
+/// Whether the bytes read so far hold the whole answer.
+#[derive(Debug, PartialEq, Eq)]
+enum Framing {
+    /// The headers, and the body their framing announces, have arrived.
+    Whole,
+    /// More is to come, or the body runs to the end of the connection.
+    Open,
+}
+
+fn framing(raw: &[u8]) -> Framing {
+    let Some(end) = raw.windows(4).position(|w| w == b"\r\n\r\n") else {
+        return Framing::Open;
+    };
+    let head = String::from_utf8_lossy(&raw[..end]).to_ascii_lowercase();
+    let rest = &raw[end + 4..];
+    let value = |name: &str| {
+        head.split("\r\n")
+            .skip(1)
+            .find_map(|l| l.split_once(':').filter(|(n, _)| n.trim() == name))
+            .map(|(_, v)| v.trim().to_owned())
+    };
+    let status = head.split(' ').nth(1).unwrap_or_default();
+    if status.starts_with('1') || status == "204" || status == "304" {
+        return Framing::Whole;
+    }
+    if value("transfer-encoding").is_some_and(|v| v == "chunked") {
+        return if dechunk(rest).is_ok() {
+            Framing::Whole
+        } else {
+            Framing::Open
+        };
+    }
+    match value("content-length").and_then(|v| v.parse::<usize>().ok()) {
+        Some(len) if rest.len() >= len => Framing::Whole,
+        _ => Framing::Open,
+    }
 }
 
 /// Parses a whole HTTP/1.x response; the body framed by `Content-Length`, chunked encoding or
@@ -401,11 +473,14 @@ fn dechunk(mut rest: &[u8]) -> Result<Vec<u8>, String> {
         if size == 0 {
             return Ok(body);
         }
-        if rest.len() < size + 2 || &rest[size..size + 2] != b"\r\n" {
+        let end = size
+            .checked_add(2)
+            .ok_or_else(|| format!("chunk size `{size_text}`"))?;
+        if rest.len() < end || &rest[size..end] != b"\r\n" {
             return Err("a chunk ended early".to_owned());
         }
         body.extend_from_slice(&rest[..size]);
-        rest = &rest[size + 2..];
+        rest = &rest[end..];
     }
 }
 
@@ -555,6 +630,7 @@ mod tests {
             b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\nzz\r\n",
             b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n2\r\nab",
             b"HTTP/1.1 200 OK",
+            b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\nffffffffffffffff\r\nab",
         ] {
             assert!(
                 parse_response(raw).is_err(),
@@ -562,6 +638,92 @@ mod tests {
                 String::from_utf8_lossy(raw)
             );
         }
+    }
+
+    #[test]
+    fn plain_http_connects_only_to_a_loopback_address() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let client = Client::new(
+            BaseUrl::parse(&format!("http://platform.localhost:{port}")).unwrap(),
+            Duration::from_secs(2),
+        )
+        .unwrap();
+        // A resolver that answers the name with a remote address: refused before any connection.
+        let remote: SocketAddr = format!("192.0.2.1:{port}").parse().unwrap();
+        let err = client.connect_to([remote].into_iter()).unwrap_err();
+        assert!(
+            matches!(&err, HttpError::Connect(_, e) if e.kind() == io::ErrorKind::PermissionDenied),
+            "{err}"
+        );
+        // The same name answered with loopback first and a remote address after: the loopback one is used.
+        let local: SocketAddr = format!("127.0.0.1:{port}").parse().unwrap();
+        assert!(client.connect_to([remote, local].into_iter()).is_ok());
+    }
+
+    #[test]
+    fn spaces_and_control_characters_are_refused_before_sending() {
+        for text in [
+            "http://localhost:1/a b",
+            "https://ex\r\nample.com",
+            "localhost\t",
+        ] {
+            assert!(BaseUrl::parse(text).is_err(), "{text:?}");
+        }
+        let client = Client::new(
+            BaseUrl::parse("http://127.0.0.1:1").unwrap(),
+            Duration::from_secs(1),
+        )
+        .unwrap();
+        for token in ["a b", "a\r\nX-Evil: 1", ""] {
+            assert!(
+                matches!(
+                    client.send("GET", "/", Some(token), None),
+                    Err(HttpError::BadToken)
+                ),
+                "{token:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_read_stops_at_the_framed_end() {
+        assert_eq!(
+            framing(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nab"),
+            Framing::Whole
+        );
+        assert_eq!(
+            framing(b"HTTP/1.1 200 OK\r\nContent-Length: 3\r\n\r\nab"),
+            Framing::Open
+        );
+        assert_eq!(framing(b"HTTP/1.1 200 OK\r\n\r\nab"), Framing::Open);
+        assert_eq!(
+            framing(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n2\r\nab\r\n0\r\n\r\n"),
+            Framing::Whole
+        );
+        assert_eq!(framing(b"HTTP/1.1 204 No Content\r\n\r\n"), Framing::Whole);
+        // A server that answers and keeps the connection open: the answer is read without waiting for the close.
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let (done_tx, done_rx) = std::sync::mpsc::channel::<()>();
+        let server = thread::spawn(move || {
+            let (mut s, _) = listener.accept().unwrap();
+            read_request(&mut s);
+            s.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")
+                .unwrap();
+            let _ = done_rx.recv_timeout(Duration::from_secs(10));
+        });
+        let client = Client::new(
+            BaseUrl::parse(&format!("http://127.0.0.1:{port}")).unwrap(),
+            Duration::from_secs(5),
+        )
+        .unwrap();
+        let start = std::time::Instant::now();
+        let r = client.send("GET", "/", None, None).unwrap();
+        assert_eq!(r.body, b"ok");
+        assert!(start.elapsed() < Duration::from_secs(4));
+        done_tx.send(()).unwrap();
+        server.join().unwrap();
     }
 
     #[test]

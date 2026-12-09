@@ -5,7 +5,7 @@
 
 use clap::{Parser, Subcommand};
 use krishiv_client::commands::{
-    LoginArgs, LogoutArgs, PlatformArgs, SqlArgs, WhoamiArgs, run, run_logout, run_platform,
+    LoginArgs, LogoutArgs, PlatformArgs, SqlArgs, WhoamiArgs, run_login, run_logout, run_platform,
     run_sql, run_whoami,
 };
 
@@ -34,7 +34,7 @@ enum Command {
 fn main() {
     let cli = Cli::parse();
     let code = match &cli.command {
-        Command::Login(args) => run(args),
+        Command::Login(args) => run_login(args),
         Command::Whoami(args) => run_whoami(args),
         Command::Logout(args) => run_logout(args),
         Command::Sql(args) => run_sql(args),

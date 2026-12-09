@@ -18,7 +18,7 @@ use crate::token_store::{StoreEnv, TokenSource};
 #[derive(Debug, clap::Args)]
 pub struct WhoamiArgs {
     /// The profile (default `KRISHIV_PROFILE`, else `default`).
-    #[arg(long)]
+    #[arg(short = 'p', long)]
     pub(crate) profile: Option<String>,
     /// Say where the host and the token came from.
     #[arg(long)]
@@ -32,7 +32,7 @@ pub struct WhoamiArgs {
 #[derive(Debug, clap::Args)]
 pub struct LogoutArgs {
     /// The profile (default `KRISHIV_PROFILE`, else `default`).
-    #[arg(long)]
+    #[arg(short = 'p', long)]
     pub(crate) profile: Option<String>,
 }
 
@@ -145,6 +145,15 @@ pub(crate) fn logout(
             .map_or_else(|| "it expires".to_owned(), Clone::clone);
         format!("{why}; the token stays valid until {until}")
     };
+    // A failure that may pass (no network, a 5xx) keeps the token here, so `logout` can be run again;
+    // one that will not (a platform that cannot revoke, a stored address no longer valid) forgets it.
+    let failed = |why: String| {
+        PlatformError::Other(format!(
+            "could not revoke the token: {why}; you are still signed in (profile `{profile}`). Run \
+             `krishiv logout` again when {} answers, or end the token in the console's token page",
+            stored.host
+        ))
+    };
     let note = match client_for(&stored.host) {
         Err(e) => Some(stays(&e.to_string())),
         Ok(client) => match client.send(
@@ -153,16 +162,13 @@ pub(crate) fn logout(
             Some(&stored.token),
             None,
         ) {
-            Err(e) => Some(stays(&format!("could not revoke it: {e}"))),
+            Err(e) => return Err(failed(e.to_string())),
             // Revoked, or already no longer valid there.
             Ok(resp) if (200..300).contains(&resp.status) || resp.status == 401 => None,
-            Ok(resp) if matches!(resp.status, 404 | 405) => {
-                Some(stays("this platform cannot revoke a token from the CLI"))
-            }
-            Ok(resp) => Some(stays(&format!(
-                "could not revoke it: {}",
-                ApiError::from_response(&resp)
-            ))),
+            Ok(resp) if matches!(resp.status, 404 | 405) => Some(stays(
+                "this platform cannot revoke a token from the CLI; end it in the console's token page",
+            )),
+            Ok(resp) => return Err(failed(ApiError::from_response(&resp).to_string())),
         },
     };
     file_only.remove(&profile)?;
@@ -355,7 +361,7 @@ mod tests {
         let (code, _, err) = run_logout_with(&env);
         assert_eq!(code, 0);
         assert!(
-            err.contains("cannot revoke a token from the CLI; the token stays valid until 2027-01-01T00:00:00Z"),
+            err.contains("cannot revoke a token from the CLI; end it in the console's token page; the token stays valid until 2027-01-01T00:00:00Z"),
             "{err}"
         );
         assert!(env.load("default").unwrap().is_none());
@@ -371,11 +377,20 @@ mod tests {
             ..env
         };
         let (code, _, err) = run_logout_with(&env);
-        assert_eq!(code, 0);
-        assert!(err.contains("could not revoke it"), "{err}");
-        assert!(err.contains("stays valid until it expires"), "{err}");
-        assert!(err.contains("KRISHIV_TOKEN is still set"), "{err}");
+        assert_eq!(code, crate::api::EXIT_FAILED);
+        assert!(err.contains("could not revoke the token"), "{err}");
+        assert!(err.contains("still signed in"), "{err}");
         let file_only = StoreEnv { token: None, ..env };
-        assert!(file_only.load("default").unwrap().is_none());
+        assert!(
+            file_only.load("default").unwrap().is_some(),
+            "kept for another try"
+        );
+
+        // A 5xx is passing too: kept, exit 1.
+        let fake = Fake::start(vec![Reply::empty(503)]);
+        let env = signed_in(dir.path(), &fake.url(), None);
+        let (code, _, err) = run_logout_with(&env);
+        assert_eq!(code, crate::api::EXIT_FAILED, "{err}");
+        assert!(env.load("default").unwrap().is_some());
     }
 }

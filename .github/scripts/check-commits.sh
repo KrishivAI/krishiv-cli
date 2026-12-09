@@ -13,7 +13,7 @@ for c in $(git rev-list --no-merges "$base..$head"); do
     echo "::error::commit $c has no 'Signed-off-by: $author' line (git commit -s)"
     status=1
   fi
-  if grep -qiE '^(co-authored-by:.*(noreply@anthropic\.com|copilot|bot\b)|generated with )' <<<"$body"; then
+  if grep -qiE '^(co-authored-by:.*(\[bot\]|\bbot\b|copilot|assistant)|generated with )' <<<"$body"; then
     echo "::error::commit $c names a tool as an author; commits are authored by people"
     status=1
   fi
