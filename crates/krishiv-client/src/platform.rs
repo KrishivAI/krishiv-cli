@@ -289,16 +289,15 @@ mod tests {
         }
     }
 
+    /// One recorded call: the program, its words, and whether stdout was captured.
+    type Call = (PathBuf, Vec<String>, bool);
+
     /// Runs `args` with a runner that records the call and answers `answer`.
     fn run_with(
         args: &PlatformArgs,
         dir: &Path,
         answer: (i32, &str),
-    ) -> (
-        Result<i32, PlatformError>,
-        Vec<(PathBuf, Vec<String>, bool)>,
-        String,
-    ) {
+    ) -> (Result<i32, PlatformError>, Vec<Call>, String) {
         let mut calls = Vec::new();
         let mut runner = |p: &Path, w: &[String], c: bool| {
             calls.push((p.to_path_buf(), w.to_vec(), c));
