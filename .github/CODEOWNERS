@@ -1,0 +1,7 @@
+# Default owner for everything not matched below.
+*                     @techgopal
+
+# Authentication and token storage need the same owner's review.
+/crates/krishiv-client/src/auth/   @techgopal
+/crates/krishiv-client/src/token/  @techgopal
+/.github/                          @techgopal

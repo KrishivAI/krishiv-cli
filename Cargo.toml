@@ -1,0 +1,27 @@
+[workspace]
+resolver = "3"
+members = ["crates/*"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+# The engine's `krishiv` binary depends on these crates, so they build with its minimum Rust.
+rust-version = "1.97"
+license = "Apache-2.0"
+repository = "https://github.com/KrishivAI/krishiv-cli"
+homepage = "https://krishiv.ai"
+authors = ["The Krishiv Authors"]
+
+[workspace.dependencies]
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+missing_docs = "warn"
+
+[workspace.lints.clippy]
+unwrap_used = "warn"
+expect_used = "warn"
+panic = "warn"
+dbg_macro = "warn"
+print_stdout = "warn"
+print_stderr = "warn"

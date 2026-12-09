@@ -1,0 +1,18 @@
+[package]
+name = "krishiv-client"
+description = "Client for the Krishiv platform API: device login, token storage and typed requests"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+authors.workspace = true
+readme = "README.md"
+keywords = ["krishiv", "spark", "cli", "client"]
+categories = ["api-bindings", "command-line-utilities"]
+
+[dependencies]
+
+[lints]
+workspace = true

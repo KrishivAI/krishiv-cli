@@ -1,0 +1,11 @@
+Krishiv CLI
+Copyright 2026 The Krishiv Authors
+
+This product is licensed under the Apache License, Version 2.0 (see LICENSE).
+Contributions are accepted under the Developer Certificate of Origin (DCO);
+sign off every commit with `git commit -s`.
+
+This product includes software developed by third parties. Notices that must
+be preserved are listed below. Add an entry whenever third-party code, data or
+test files are copied into this repository (not for ordinary dependencies,
+whose licenses are checked by `cargo deny`).
