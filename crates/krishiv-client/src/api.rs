@@ -90,9 +90,12 @@ impl PlatformError {
             Self::Api(e) => match e.status {
                 401 | 403 => EXIT_AUTH,
                 404 => EXIT_NOT_FOUND,
+                // A compute that did not start (`409 not_ready`) never ran the statement: §3.3's 3, not 6.
+                _ if matches!(e.code.as_deref(), Some("quota_exceeded" | "not_ready")) => {
+                    EXIT_NOT_RUN
+                }
                 409 | 412 => EXIT_CONFLICT,
                 429 => EXIT_NOT_RUN,
-                _ if e.code.as_deref() == Some("quota_exceeded") => EXIT_NOT_RUN,
                 _ => EXIT_FAILED,
             },
             Self::Store(_) | Self::Http(_) | Self::Statement(_) | Self::Other(_) => EXIT_FAILED,
@@ -406,6 +409,7 @@ mod tests {
             (api(403, None), EXIT_AUTH),
             (api(404, None), EXIT_NOT_FOUND),
             (api(409, Some("conflict")), EXIT_CONFLICT),
+            (api(409, Some("not_ready")), EXIT_NOT_RUN),
             (api(412, None), EXIT_CONFLICT),
             (api(429, None), EXIT_NOT_RUN),
             (api(400, Some("quota_exceeded")), EXIT_NOT_RUN),
