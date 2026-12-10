@@ -470,8 +470,10 @@ enum Chunk {
 
 fn next_chunk(rest: &[u8]) -> Chunk {
     let Some(eol) = rest.windows(2).position(|w| w == b"\r\n") else {
-        // A size line that never ends would be searched again on every read; refuse a long one.
-        return if rest.len() > MAX_CHUNK_SIZE_LINE {
+        // A size line that never ends would be searched again on every read; refuse a long one. A last CR
+        // (its LF not yet read) is not part of the line, so the rule does not depend on where a read ends.
+        let line = rest.strip_suffix(b"\r").unwrap_or(rest);
+        return if line.len() > MAX_CHUNK_SIZE_LINE {
             Chunk::Bad
         } else {
             Chunk::Partial
@@ -584,6 +586,12 @@ fn dechunk(mut rest: &[u8]) -> Result<Vec<u8>, String> {
             .windows(2)
             .position(|w| w == b"\r\n")
             .ok_or_else(|| "a chunk size line has no end".to_owned())?;
+        // The scan's limit, so the parse refuses what the scan refused.
+        if eol > MAX_CHUNK_SIZE_LINE {
+            return Err(format!(
+                "a chunk size line is longer than {MAX_CHUNK_SIZE_LINE} bytes"
+            ));
+        }
         let line =
             std::str::from_utf8(&rest[..eol]).map_err(|_| "a chunk size is not text".to_owned())?;
         let size_text = line.split(';').next().unwrap_or_default().trim();
@@ -732,9 +740,25 @@ mod tests {
         assert!(matches!(next_chunk(b"4;ext"), Chunk::Partial));
         let long = vec![b'0'; MAX_CHUNK_SIZE_LINE + 1];
         assert!(matches!(next_chunk(&long), Chunk::Bad));
-        let mut ended = long;
+        let mut ended = long.clone();
         ended.extend_from_slice(b"\r\n");
         assert!(matches!(next_chunk(&ended), Chunk::Bad));
+        assert!(dechunk(&ended).unwrap_err().contains("longer than"));
+        // A line at the cap is the same whether its CRLF arrives in one read or split after the CR.
+        let mut at_cap = vec![b'0'; MAX_CHUNK_SIZE_LINE - 1];
+        at_cap.push(b'4');
+        let mut cr_only = at_cap.clone();
+        cr_only.push(b'\r');
+        assert!(matches!(next_chunk(&cr_only), Chunk::Partial));
+        at_cap.extend_from_slice(b"\r\nWiki\r\n");
+        assert!(matches!(next_chunk(&at_cap), Chunk::Next(_)));
+        assert_eq!(
+            dechunk(&[at_cap.as_slice(), b"0\r\n\r\n"].concat()).unwrap(),
+            b"Wiki"
+        );
+        let mut over = long;
+        over.push(b'\r');
+        assert!(matches!(next_chunk(&over), Chunk::Bad));
     }
 
     #[test]

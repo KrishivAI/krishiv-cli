@@ -38,6 +38,8 @@ case_of fail -s -m "change" -m "Co-Authored-By: Copilot <copilot@example.com>"
 case_of fail -s -m "change" -m "Generated with a tool"
 case_of fail -s -m "change" -m "🤖 Generated with [Tool](https://example.com)"
 case_of fail -s -m "change" -m "Co-Authored-By: Some Agent <agent@vendor.example>"
+case_of pass -s -m "change" -m "Co-Authored-By: Mira <mira@user-agent.example>"
+case_of fail -s -m "change" -m "Co-Authored-By: build bot <ci@example.com>"
 case_of pass -s -m "change" -m "Docs generated with cargo doc are in target/."
 case_of fail -m "no sign-off"
 
