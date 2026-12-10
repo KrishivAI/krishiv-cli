@@ -121,6 +121,13 @@ pub(crate) struct SqlIo<'a> {
 }
 
 /// A statement the platform accepted and that has not ended: what `:cancel` needs.
+#[cfg_attr(
+    all(not(unix), not(test)),
+    expect(
+        dead_code,
+        reason = "only the Unix signal thread cancels; Windows Ctrl-C ends the process"
+    )
+)]
 #[derive(Clone)]
 pub(crate) struct Running {
     client: Client,
@@ -134,10 +141,24 @@ pub(crate) struct Running {
 static RUNNING: Mutex<Option<Running>> = Mutex::new(None);
 
 /// The time the cancel request may take before the process ends anyway.
+#[cfg_attr(
+    all(not(unix), not(test)),
+    expect(
+        dead_code,
+        reason = "only the Unix signal thread cancels; Windows Ctrl-C ends the process"
+    )
+)]
 const CANCEL_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Sends `POST .../statements/{id}:cancel` once and says on `err` what came of it. Its failure changes nothing:
 /// the process ends with 130 either way.
+#[cfg_attr(
+    all(not(unix), not(test)),
+    expect(
+        dead_code,
+        reason = "only the Unix signal thread cancels; Windows Ctrl-C ends the process"
+    )
+)]
 fn cancel(running: &Running, err: &mut dyn Write) {
     let client = running.client.clone().with_timeout(CANCEL_TIMEOUT);
     let url = format!("{}:cancel", running.path);
@@ -156,6 +177,8 @@ fn cancel(running: &Running, err: &mut dyn Write) {
 fn cancel_on_interrupt() {
     #[cfg(unix)]
     {
+        /// The exit code after SIGINT or SIGTERM (128 + SIGINT, as a shell reports an interrupted command).
+        const EXIT_INTERRUPTED: i32 = 130;
         static INSTALLED: std::sync::OnceLock<()> = std::sync::OnceLock::new();
         INSTALLED.get_or_init(|| {
             use signal_hook::consts::{SIGINT, SIGTERM};
@@ -175,9 +198,6 @@ fn cancel_on_interrupt() {
         });
     }
 }
-
-/// The exit code after SIGINT or SIGTERM (128 + SIGINT, as a shell reports an interrupted command).
-const EXIT_INTERRUPTED: i32 = 130;
 
 impl std::fmt::Debug for SqlIo<'_> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
