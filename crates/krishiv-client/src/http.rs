@@ -500,14 +500,14 @@ fn final_answer(mut raw: &[u8]) -> &[u8] {
     raw
 }
 
-/// Parses a whole HTTP/1.x response; the body framed by `Content-Length`, chunked encoding or
-/// the end of the connection.
 /// Parses an answer. The reason of an error quotes the server's text (status line, header, a length or chunk
 /// size), so it is cleaned of control and bidirectional characters before it can reach a terminal.
 fn parse_response(raw: &[u8]) -> Result<Response, String> {
     parse_answer(raw).map_err(|why| crate::api::clean(&why))
 }
 
+/// Parses a whole HTTP/1.x response; the body framed by `Content-Length`, chunked encoding or
+/// the end of the connection.
 fn parse_answer(raw: &[u8]) -> Result<Response, String> {
     let raw = final_answer(raw);
     let end = raw
@@ -790,20 +790,29 @@ mod tests {
             );
         }
         // The server's text in the reason reaches stderr: no escape sequence, bare CR/LF or direction override.
-        for raw in [
-            b"HTTP/1.1 abc\x1b]0;x\x07\x1b[2J OK\r\n\r\n".as_slice(),
-            b"HTTP/1.1 200 OK\r\nbad\x1b[31m\rline\nhere\r\n\r\n",
-            b"HTTP/1.1 200 OK\r\nContent-Length: 1\x1b[2J\r\n\r\n",
-            "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\nz\u{202E}\x1b\r\n".as_bytes(),
+        for (raw, quoted) in [
+            (
+                b"HTTP/1.1 abc\x1b]0;x\x07\x1b[2J OK\r\n\r\n".as_slice(),
+                "abc]0;x[2J",
+            ),
+            (
+                b"HTTP/1.1 200 OK\r\nbad\x1b[31m\rline\nhere\r\n\r\n",
+                "bad[31mlinehere",
+            ),
+            (
+                b"HTTP/1.1 200 OK\r\nContent-Length: 1\x1b[2J\r\n\r\n",
+                "1[2J",
+            ),
+            (
+                "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\nz\u{202E}\x1b\r\n".as_bytes(),
+                "`z`",
+            ),
         ] {
             let why = parse_response(raw).unwrap_err();
+            assert!(why.contains(quoted), "{why:?} quotes {quoted:?}");
             assert!(
                 !why.chars()
                     .any(|c| c.is_control() || matches!(c, '\u{202A}'..='\u{202E}')),
-                "{why:?}"
-            );
-            assert!(
-                why.contains('[') || why.contains("abc") || why.contains('z'),
                 "{why:?}"
             );
         }

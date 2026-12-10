@@ -170,12 +170,12 @@ impl std::fmt::Display for ApiError {
 }
 
 /// Text from the server without control characters or the bidirectional formatting characters (U+061C,
-/// U+200E-U+200F, U+202A-U+202E, U+2066-U+2069), so it cannot drive the terminal or reorder a printed link.
+/// U+200E-U+200F, U+202A-U+202E, U+2066-U+2069) or the line and paragraph separators (U+2028-U+2029), so it cannot drive the terminal or reorder a printed link.
 pub(crate) fn clean(text: &str) -> String {
     text.chars()
         .filter(|c| {
             !c.is_control()
-                && !matches!(c, '\u{061C}' | '\u{200E}' | '\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}')
+                && !matches!(c, '\u{061C}' | '\u{200E}' | '\u{200F}' | '\u{2028}'..='\u{202E}' | '\u{2066}'..='\u{2069}')
         })
         .collect()
 }
@@ -421,6 +421,7 @@ mod tests {
     #[test]
     fn clean_removes_bidirectional_overrides() {
         assert_eq!(clean("ab\u{202E}cd\u{2066}e\u{200F}f"), "abcdef");
+        assert_eq!(clean("a\u{2028}b\u{2029}c"), "abc");
         assert_eq!(clean("héllo 世界"), "héllo 世界");
     }
 
