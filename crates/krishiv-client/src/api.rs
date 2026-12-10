@@ -170,7 +170,8 @@ impl std::fmt::Display for ApiError {
 }
 
 /// Text from the server without control characters or the bidirectional formatting characters (U+061C,
-/// U+200E-U+200F, U+202A-U+202E, U+2066-U+2069) or the line and paragraph separators (U+2028-U+2029), so it cannot drive the terminal or reorder a printed link.
+/// U+200E-U+200F, U+202A-U+202E, U+2066-U+2069) or the line and paragraph separators (U+2028-U+2029), so it
+/// cannot drive the terminal or reorder a printed link.
 pub(crate) fn clean(text: &str) -> String {
     text.chars()
         .filter(|c| {
