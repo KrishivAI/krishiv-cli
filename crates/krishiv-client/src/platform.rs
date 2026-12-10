@@ -236,8 +236,9 @@ pub(crate) fn platform(
     Ok(code)
 }
 
-/// The exit code after Ctrl-C (128 + SIGINT).
-const EXIT_INTERRUPTED: i32 = 130;
+/// The exit code after Ctrl-C (128 + SIGINT, as a shell reports an interrupted command); `sql` exits with it
+/// after SIGINT or SIGTERM too.
+pub(crate) const EXIT_INTERRUPTED: i32 = 130;
 
 /// On Unix, refuses to run `host` unless the folder, the host command and (when it is a link) the file it
 /// points to and that file's folder each belong to this user or to root and are writable by no one else: a
@@ -372,7 +373,12 @@ mod tests {
     use crate::api::{EXIT_NOT_FOUND, EXIT_USAGE};
 
     fn install(form: &str) -> tempfile::TempDir {
-        let dir = tempfile::tempdir().unwrap();
+        install_in(form, &std::env::temp_dir())
+    }
+
+    /// An installation in a new folder under `parent`.
+    fn install_in(form: &str, parent: &Path) -> tempfile::TempDir {
+        let dir = tempfile::tempdir_in(parent).unwrap();
         std::fs::write(
             dir.path().join(".install.json"),
             format!(
@@ -525,14 +531,10 @@ mod tests {
         assert_eq!(result.unwrap_err().exit_code(), EXIT_USAGE);
         assert!(calls.is_empty());
 
-        let dir = install("compose");
-        let parent = dir.path().parent().unwrap();
-        let name = dir.path().file_name().unwrap();
+        // Under the current folder, so the relative path needs no drive (Windows keeps temp on another one).
         let cwd = std::env::current_dir().unwrap();
-        let relative: PathBuf = std::iter::repeat_n("..", cwd.components().count())
-            .collect::<PathBuf>()
-            .join(parent.strip_prefix("/").unwrap_or(parent))
-            .join(name);
+        let dir = install_in("compose", &cwd);
+        let relative: PathBuf = dir.path().strip_prefix(&cwd).unwrap().to_path_buf();
         assert!(relative.is_relative());
         let (result, calls, _) = run_with(&args(PlatformCommand::Start), &relative, (0, ""));
         assert_eq!(result.unwrap(), 0);

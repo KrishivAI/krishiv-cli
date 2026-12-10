@@ -177,8 +177,6 @@ fn cancel(running: &Running, err: &mut dyn Write) {
 fn cancel_on_interrupt() {
     #[cfg(unix)]
     {
-        /// The exit code after SIGINT or SIGTERM (128 + SIGINT, as a shell reports an interrupted command).
-        const EXIT_INTERRUPTED: i32 = 130;
         static INSTALLED: std::sync::OnceLock<()> = std::sync::OnceLock::new();
         INSTALLED.get_or_init(|| {
             use signal_hook::consts::{SIGINT, SIGTERM};
@@ -192,7 +190,7 @@ fn cancel_on_interrupt() {
                     if let Some(running) = running {
                         cancel(&running, &mut std::io::stderr().lock());
                     }
-                    std::process::exit(EXIT_INTERRUPTED);
+                    std::process::exit(crate::platform::EXIT_INTERRUPTED);
                 }
             });
         });
