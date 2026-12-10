@@ -117,7 +117,21 @@ pub(crate) fn login(args: &LoginArgs, io: &mut Io<'_>) -> Result<(), PlatformErr
             .map(|secs| api::rfc3339_after((io.now)(), secs));
         (issued.token, expires_at)
     };
-    let me = get_me(&client, &token)?;
+    let me = match get_me(&client, &token) {
+        Ok(me) => me,
+        Err(e) => {
+            // A token the flow issued and nobody stores must not stay valid. A `--token-stdin` token is the
+            // person's own: it is left alone.
+            if !args.token_stdin {
+                let _ = writeln!(
+                    io.err,
+                    "Signing in did not finish: {}.",
+                    revoke(&client, &token)
+                );
+            }
+            return Err(e);
+        }
+    };
     let stored = StoredToken {
         host: host.clone(),
         token: token.clone(),
@@ -357,14 +371,7 @@ fn store_or_revoke(
 ) -> Result<std::path::PathBuf, PlatformError> {
     let token = stored.token.clone();
     env.save(profile, stored).map_err(|e| {
-        let revoked = client
-            .send("DELETE", "/api/v1/me/tokens/current", Some(&token), None)
-            .is_ok_and(|r| (200..300).contains(&r.status) || r.status == 401);
-        let note = if revoked {
-            "the new token was revoked"
-        } else {
-            "the new token could not be revoked; end it in the console's token page"
-        };
+        let note = revoke(client, &token);
         // A store refusal stays a usage error (exit 2), as it is before the flow.
         match e {
             StoreError::Storage(_) | StoreError::HostMissing => {
@@ -373,6 +380,18 @@ fn store_or_revoke(
             e => PlatformError::Other(format!("{e} ({note})")),
         }
     })
+}
+
+/// Ends `token` on the platform (a 401 means it is already gone) and says how that went, for the error.
+fn revoke(client: &Client, token: &str) -> &'static str {
+    let revoked = client
+        .send("DELETE", "/api/v1/me/tokens/current", Some(token), None)
+        .is_ok_and(|r| (200..300).contains(&r.status) || r.status == 401);
+    if revoked {
+        "the new token was revoked"
+    } else {
+        "the new token could not be revoked; end it in the console's token page"
+    }
 }
 
 /// A 409 whose `code` is `not_ready`: the platform has not been set up. Any other 409 is the answer's own
@@ -680,6 +699,51 @@ mod tests {
         let req = &fake.requests()[0];
         assert_eq!(req.line(), "DELETE /api/v1/me/tokens/current");
         assert_eq!(req.bearer.as_deref(), Some("kcli_new"));
+    }
+
+    #[test]
+    fn a_device_token_whose_me_request_fails_is_revoked() {
+        let dir = tempfile::tempdir().unwrap();
+        let fake = Fake::start(vec![
+            device_reply(false),
+            Reply::json(
+                200,
+                &json!({"access_token": "kcli_new", "token_type": "Bearer"}),
+            ),
+            Reply::empty(503),
+            Reply::empty(204),
+        ]);
+        let path = dir.path().join("c.json");
+        let env = StoreEnv {
+            credentials: Some(path.clone()),
+            ..StoreEnv::default()
+        };
+        let r = run_login(&args(Some(fake.url())), env, "");
+        assert_eq!(r.code, 1, "{}", r.err);
+        assert!(r.err.contains("the new token was revoked"), "{}", r.err);
+        assert!(!path.exists(), "nothing was stored");
+        let reqs = fake.requests();
+        let last = reqs.last().unwrap();
+        assert_eq!(last.line(), "DELETE /api/v1/me/tokens/current");
+        assert_eq!(last.bearer.as_deref(), Some("kcli_new"));
+    }
+
+    #[test]
+    fn a_token_from_stdin_whose_me_request_fails_is_left_alone() {
+        let dir = tempfile::tempdir().unwrap();
+        let fake = Fake::start(vec![Reply::empty(503)]);
+        let env = StoreEnv {
+            credentials: Some(dir.path().join("c.json")),
+            ..StoreEnv::default()
+        };
+        let mut a = args(Some(fake.url()));
+        a.token_stdin = true;
+        let r = run_login(&a, env, "kcli_mine\n");
+        assert_eq!(r.code, 1, "{}", r.err);
+        assert!(!r.err.contains("revoked"), "{}", r.err);
+        let reqs = fake.requests();
+        assert_eq!(reqs.len(), 1);
+        assert_eq!(reqs[0].line(), "GET /api/v1/me");
     }
 
     #[test]
