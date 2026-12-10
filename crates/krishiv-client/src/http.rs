@@ -384,14 +384,18 @@ impl Scan {
                 return Framing::Open;
             };
             let end = from + pos;
-            let head = String::from_utf8_lossy(&raw[self.head_start..end]).to_ascii_lowercase();
-            let status = head.split(' ').nth(1).unwrap_or_default();
-            if status.starts_with('1') {
+            if is_interim(&raw[self.head_start..end]) {
                 // An interim answer (e.g. 103 Early Hints): the final one follows.
                 self.head_start = end + 4;
                 self.searched = end + 4;
                 continue;
             }
+            let head = String::from_utf8_lossy(&raw[self.head_start..end]).to_ascii_lowercase();
+            let status = head
+                .split("\r\n")
+                .next()
+                .and_then(|line| line.split(' ').nth(1))
+                .unwrap_or_default();
             let value = |name: &str| {
                 head.split("\r\n")
                     .skip(1)
@@ -427,6 +431,9 @@ impl Scan {
     }
 }
 
+/// The longest chunk-size line (hex size and extensions) accepted.
+const MAX_CHUNK_SIZE_LINE: usize = 256;
+
 /// One step of a chunked body scan.
 enum Chunk {
     /// The zero-length chunk.
@@ -441,8 +448,16 @@ enum Chunk {
 
 fn next_chunk(rest: &[u8]) -> Chunk {
     let Some(eol) = rest.windows(2).position(|w| w == b"\r\n") else {
-        return Chunk::Partial;
+        // A size line that never ends would be searched again on every read; refuse a long one.
+        return if rest.len() > MAX_CHUNK_SIZE_LINE {
+            Chunk::Bad
+        } else {
+            Chunk::Partial
+        };
     };
+    if eol > MAX_CHUNK_SIZE_LINE {
+        return Chunk::Bad;
+    }
     let Ok(line) = std::str::from_utf8(&rest[..eol]) else {
         return Chunk::Bad;
     };
@@ -463,14 +478,19 @@ fn next_chunk(rest: &[u8]) -> Chunk {
     }
 }
 
+/// Whether a head (the bytes before its blank line) is an interim 1xx answer: the status code on its
+/// first line starts with `1`. `Scan` and `final_answer` both use this one rule.
+fn is_interim(head: &[u8]) -> bool {
+    head.split(|&b| b == b'\r')
+        .next()
+        .and_then(|line| line.split(|&b| b == b' ').nth(1))
+        .is_some_and(|code| code.first() == Some(&b'1'))
+}
+
 /// Skips interim 1xx answers: the final answer's bytes.
 fn final_answer(mut raw: &[u8]) -> &[u8] {
     while let Some(end) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
-        let interim = raw
-            .split(|&b| b == b' ')
-            .nth(1)
-            .is_some_and(|s| s.first() == Some(&b'1'));
-        if !interim {
+        if !is_interim(&raw[..end]) {
             break;
         }
         raw = &raw[end + 4..];
@@ -670,6 +690,29 @@ mod tests {
         assert!(req.contains("Authorization: Bearer kcli_t\r\n"), "{req}");
         assert!(req.contains("Content-Length: 7\r\n"), "{req}");
         assert!(req.ends_with("\r\n\r\n{\"k\":2}"), "{req}");
+    }
+
+    #[test]
+    fn one_interim_rule_looks_at_the_status_line_only() {
+        assert!(is_interim(b"HTTP/1.1 103 Early Hints\r\nLink: </a>"));
+        assert!(!is_interim(b"HTTP/1.1 200 OK\r\nX: 1"));
+        // No space on the status line: the next header's tokens are not read as a status.
+        assert!(!is_interim(b"HTTP/1.1\r\nX 1"));
+        assert_eq!(
+            final_answer(b"HTTP/1.1\r\nX 1\r\n\r\nbody"),
+            b"HTTP/1.1\r\nX 1\r\n\r\nbody"
+        );
+    }
+
+    #[test]
+    fn a_chunk_size_line_that_never_ends_is_refused() {
+        assert!(matches!(next_chunk(b"4\r\nWiki\r\n"), Chunk::Next(9)));
+        assert!(matches!(next_chunk(b"4;ext"), Chunk::Partial));
+        let long = vec![b'0'; MAX_CHUNK_SIZE_LINE + 1];
+        assert!(matches!(next_chunk(&long), Chunk::Bad));
+        let mut ended = long;
+        ended.extend_from_slice(b"\r\n");
+        assert!(matches!(next_chunk(&ended), Chunk::Bad));
     }
 
     #[test]
