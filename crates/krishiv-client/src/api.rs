@@ -10,7 +10,7 @@ use serde_json::Value;
 use crate::http::{BaseUrl, Client, HttpError, Response};
 use crate::token_store::StoreError;
 
-/// How long one request to platformd may take.
+/// How long one request to the platform may take.
 pub(crate) const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Exit code: the command failed.
@@ -160,7 +160,7 @@ pub(crate) struct ApiError {
     pub(crate) class: Option<String>,
     /// `error.sqlstate`, when the platform names one.
     pub(crate) sqlstate: Option<String>,
-    /// `error.message`, or a few words when the body is not platformd's error shape.
+    /// `error.message`, or a few words when the body is not the platform's error shape.
     pub(crate) message: String,
     /// `error.hint`.
     pub(crate) hint: Option<String>,

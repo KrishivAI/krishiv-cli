@@ -2,7 +2,7 @@
 //! `krishiv login [HOST] [--token-stdin] [--profile P]`: signs in to a platform and stores the
 //! token.
 //!
-//! The device flow of platformd (RFC 8628 in platformd's own error shape): `POST /api/v1/auth/device`
+//! The platform's device flow (RFC 8628 in the platform's own error shape): `POST /api/v1/auth/device`
 //! gives a user code and a page; the person approves it in the console while the CLI polls
 //! `POST /api/v1/auth/token` every `interval` seconds, five seconds slower after each
 //! `KRISHIV_SLOW_DOWN` or a lost connection or 5xx (polled again, never final), and as long as a 429's
@@ -20,7 +20,7 @@ use crate::api::{
     self, ApiError, PlatformError, clean, client_for, get_me, json_ok, missing, profile_name,
 };
 use crate::http::{Client, HttpError, Response};
-use crate::token_store::{StoreEnv, StoredToken};
+use crate::token_store::{StoreEnv, StoreError, StoredToken};
 
 /// `krishiv login`. The console shows the request as "krishiv CLI on <this machine's host name>" (the host name
 /// is sent to the platform where the system names one in `/proc` or `/etc/hostname`).
@@ -238,9 +238,16 @@ pub(crate) fn device_flow(
     let _ = writeln!(io.err, "Waiting for the approval (Ctrl-C to stop)...");
 
     let poll = json!({ "grant_type": "device_code", "device_code": device_code }).to_string();
+    // The code's life is counted on the clock as well as by the sleeps, so a poll that hangs until the
+    // request timeout does not stretch the wait past `expires_in`.
+    let started = (io.now)();
     let mut waited = 0_u64;
     let mut wait = interval;
     loop {
+        let clock = (io.now)()
+            .duration_since(started)
+            .map_or(0, |d| d.as_secs());
+        waited = waited.max(clock);
         if waited >= expires_in {
             return Err(PlatformError::Auth(
                 "the sign-in code expired before it was approved; run `krishiv login` again"
@@ -358,7 +365,13 @@ fn store_or_revoke(
         } else {
             "the new token could not be revoked; end it in the console's token page"
         };
-        PlatformError::Other(format!("{e} ({note})"))
+        // A store refusal stays a usage error (exit 2), as it is before the flow.
+        match e {
+            StoreError::Storage(_) | StoreError::HostMissing => {
+                PlatformError::Usage(format!("{e} ({note})"))
+            }
+            e => PlatformError::Other(format!("{e} ({note})")),
+        }
     })
 }
 
@@ -420,6 +433,10 @@ mod tests {
     }
 
     fn run_login(args: &LoginArgs, env: StoreEnv, stdin: &str) -> Run {
+        run_login_at(args, env, stdin, || SystemTime::UNIX_EPOCH)
+    }
+
+    fn run_login_at(args: &LoginArgs, env: StoreEnv, stdin: &str, now: fn() -> SystemTime) -> Run {
         let mut out = Vec::new();
         let mut err = Vec::new();
         let mut input = stdin.as_bytes();
@@ -431,7 +448,7 @@ mod tests {
             err: &mut err,
             stdin: &mut input,
             sleep: &mut sleep,
-            now: || SystemTime::UNIX_EPOCH,
+            now,
         };
         let result = login(args, &mut io);
         let code = api::finish(result, "login", false, io.err);
@@ -546,6 +563,29 @@ mod tests {
         // expires_in 30 at interval 5: six polls, then the CLI stops.
         assert_eq!(r.sleeps, vec![5; 6]);
         assert!(r.err.contains("expired"), "{}", r.err);
+    }
+
+    #[test]
+    fn the_code_life_is_counted_on_the_clock_too() {
+        // Each clock read is 20 s later (a poll that hangs): at expires_in 30 the CLI stops after one poll,
+        // not after six sleeps.
+        static TICKS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        fn now() -> SystemTime {
+            let n = TICKS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            SystemTime::UNIX_EPOCH + Duration::from_secs(20 * n)
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let mut replies = vec![device_reply(false)];
+        replies.extend((0..6).map(|_| class(400, "KRISHIV_AUTHORIZATION_PENDING")));
+        let fake = Fake::start(replies);
+        let env = StoreEnv {
+            credentials: Some(dir.path().join("c.json")),
+            ..StoreEnv::default()
+        };
+        let r = run_login_at(&args(Some(fake.url())), env, "", now);
+        assert_eq!(r.code, EXIT_AUTH, "{}", r.err);
+        assert!(r.err.contains("expired"), "{}", r.err);
+        assert_eq!(r.sleeps.iter().sum::<u64>(), 5, "{:?}", r.sleeps);
     }
 
     #[test]

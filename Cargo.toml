@@ -13,12 +13,15 @@ homepage = "https://krishiv.ai"
 authors = ["The Krishiv Authors"]
 
 [workspace.dependencies]
-# Exact pins: the engine's `krishiv` binary links these crates, so they match its lock file.
-clap = { version = "=4.6.7", default-features = false, features = ["std", "derive"] }
-rustls = { version = "=0.23.46", default-features = false, features = ["aws_lc_rs", "std", "tls12"] }
-rustls-platform-verifier = { version = "=0.7.1", default-features = false }
-serde_json = { version = "=1.0.157", default-features = false, features = ["std"] }
-thiserror = { version = "=2.0.21", default-features = false }
+# Caret requirements: the engine's `krishiv` binary links these crates and its own lock file picks the
+# versions, so an exact pin here would force the engine's lock down and block its dependency bumps.
+# serde_json's floor is 1.0.157 (RUSTSEC-2026-0649/0650/0659). Cargo.lock keeps this repo's CI reproducible.
+clap = { version = "4.6", default-features = false, features = ["std", "derive"] }
+rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std", "tls12"] }
+rustls-platform-verifier = { version = "0.7.1", default-features = false }
+serde_json = { version = "1.0.157", default-features = false, features = ["std"] }
+thiserror = { version = "2.0", default-features = false }
+# Dev-only: exact pins are harmless here (never part of a dependent's build).
 rcgen = { version = "=0.14.10", default-features = false, features = ["aws_lc_rs", "crypto", "pem"] }
 tempfile = { version = "=3.27.0", default-features = false }
 

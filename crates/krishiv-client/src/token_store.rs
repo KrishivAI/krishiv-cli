@@ -7,8 +7,9 @@
 //! credentials file readable by others is refused with the `chmod` to run. On Windows the file has no
 //! access list of its own: it is protected only by the default access of the user's profile folder
 //! (`%USERPROFILE%`), which is where it lives unless `KRISHIV_CREDENTIALS` moves it. The file is never
-//! chosen silently: `login` announces it on stderr. `KRISHIV_TOKEN_STORAGE=keychain` asks for the operating system's key store, which this
-//! build does not have yet: that is an error, never a quiet fall back to the file.
+//! chosen silently: `login` announces it on stderr. `KRISHIV_TOKEN_STORAGE=keychain` asks for the
+//! operating system's key store, which this build does not have yet: that is an error, never a quiet
+//! fall back to the file.
 
 use std::collections::BTreeMap;
 use std::fs;

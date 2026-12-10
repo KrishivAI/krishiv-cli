@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-//! A fake platformd for the platform commands' tests: a loopback HTTP/1.1 server answering a
+//! A fake platform for the platform commands' tests: a loopback HTTP/1.1 server answering a
 //! scripted list of replies in order, one per connection, and recording every request. The wire
 //! shapes are those of the platform's `openapi.json`.
 

@@ -145,8 +145,10 @@ pub(crate) fn logout(
             .map_or_else(|| "it expires".to_owned(), Clone::clone);
         format!("{why}; the token stays valid until {until}")
     };
-    // A failure that may pass (no network, a 5xx) keeps the token here, so `logout` can be run again;
-    // one that will not (a platform that cannot revoke, a stored address no longer valid) forgets it.
+    // A failure that may pass (no network, a 5xx, a 408, 425 or 429) keeps the token here and exits 1, so `logout` can
+    // be run again. One that will not (a platform that cannot revoke, a stored address no longer valid)
+    // forgets it; a refusal that will not pass (another 4xx, e.g. a 403 policy) forgets it too but still
+    // exits 1, so a script sees that the token was not revoked.
     let failed = |why: String| {
         PlatformError::Other(format!(
             "could not revoke the token: {why}; you are still signed in (profile `{profile}`). Run \
@@ -168,7 +170,24 @@ pub(crate) fn logout(
             Ok(resp) if matches!(resp.status, 404 | 405) => Some(stays(
                 "this platform cannot revoke a token from the CLI; end it in the console's token page",
             )),
-            Ok(resp) => return Err(failed(ApiError::from_response(&resp).to_string())),
+            Ok(resp) if resp.status >= 500 || matches!(resp.status, 408 | 425 | 429) => {
+                return Err(failed(ApiError::from_response(&resp).to_string()));
+            }
+            Ok(resp) => {
+                let why = ApiError::from_response(&resp).to_string();
+                file_only.remove(&profile)?;
+                if env.token.is_some() {
+                    let _ = writeln!(
+                        err,
+                        "KRISHIV_TOKEN is still set in the environment; unset it to stop using that token."
+                    );
+                }
+                return Err(PlatformError::Other(format!(
+                    "could not revoke the token: {}; signed out here (profile `{profile}`), so end the \
+                     token in the console's token page",
+                    stays(&why)
+                )));
+            }
         },
     };
     file_only.remove(&profile)?;
@@ -392,5 +411,31 @@ mod tests {
         let (code, _, err) = run_logout_with(&env);
         assert_eq!(code, crate::api::EXIT_FAILED, "{err}");
         assert!(env.load("default").unwrap().is_some());
+
+        // So are a 429, a 408 and a 425.
+        for status in [429, 408, 425] {
+            let fake = Fake::start(vec![Reply::empty(status)]);
+            let env = signed_in(dir.path(), &fake.url(), None);
+            let (code, _, err) = run_logout_with(&env);
+            assert_eq!(code, crate::api::EXIT_FAILED, "{status}: {err}");
+            assert!(env.load("default").unwrap().is_some(), "{status}");
+        }
+    }
+
+    #[test]
+    fn logout_refused_for_good_forgets_but_exits_1() {
+        let dir = tempfile::tempdir().unwrap();
+        let fake = Fake::start(vec![Reply::empty(403)]);
+        let env = signed_in(dir.path(), &fake.url(), Some("2027-01-01T00:00:00Z"));
+        let (code, out, err) = run_logout_with(&env);
+        assert_eq!(code, crate::api::EXIT_FAILED, "{err}");
+        assert_eq!(out, "");
+        assert!(err.contains("could not revoke the token"), "{err}");
+        assert!(
+            err.contains("the token stays valid until 2027-01-01T00:00:00Z; signed out here"),
+            "{err}"
+        );
+        assert!(err.contains("console's token page"), "{err}");
+        assert!(env.load("default").unwrap().is_none(), "forgotten");
     }
 }
