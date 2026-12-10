@@ -16,22 +16,25 @@ use crate::api::{self, EXIT_FAILED, PlatformError};
 #[derive(Debug, clap::Args)]
 pub struct PlatformArgs {
     /// The installation's folder. Default `KRISHIV_PLATFORM_DIR`, else `~/krishiv` (the installer's default).
+    /// On Unix the folder and its host command `<dir>/krishiv` must belong to you or to root and be writable
+    /// by no one else, or nothing runs.
     #[arg(long, value_name = "DIR", global = true)]
     pub(crate) dir: Option<PathBuf>,
     /// Print the command that would run, and run nothing.
     #[arg(long, global = true)]
     pub(crate) print: bool,
-    /// Output (and errors) as JSON.
+    /// `status` and errors as JSON; `init`, `start` and `stop` print what the host command prints.
     #[arg(long, global = true)]
     pub(crate) json: bool,
     #[command(subcommand)]
     pub(crate) command: PlatformCommand,
 }
 
-/// A `krishiv platform` command.
+/// A `krishiv platform` command. Each runs the installation's host command `<dir>/krishiv`; its exit code is
+/// this command's when it is 0 or 1, and any other code is reported and ends with 1 (130 after Ctrl-C).
 #[derive(Debug, clap::Subcommand)]
 pub enum PlatformCommand {
-    /// First-run setup: `platformd init`, which prints a one-use setup link for the first admin.
+    /// First-run setup: `<dir>/krishiv admin init`, which prints a one-use setup link for the first admin.
     Init(InitArgs),
     /// Whether the platform is ready, its version and addresses.
     Status,
@@ -41,7 +44,7 @@ pub enum PlatformCommand {
     Stop,
 }
 
-/// `krishiv platform init`'s flags, passed to `platformd init` as given.
+/// `krishiv platform init`'s flags, passed to `<dir>/krishiv admin init` as given.
 #[derive(Debug, clap::Args)]
 pub struct InitArgs {
     /// A new setup link when setup was started and the link is lost.
@@ -78,7 +81,10 @@ pub(crate) type Runner<'a> =
 pub fn run_platform(args: &PlatformArgs) -> i32 {
     let mut out = std::io::stdout().lock();
     let mut err = std::io::stderr().lock();
-    let dir = args.dir.clone().or_else(default_dir);
+    let dir = match &args.dir {
+        Some(d) => Some(d.clone()),
+        None => default_dir(),
+    };
     let mut runner = run_program;
     let result = platform(args, dir.as_deref(), &mut runner, &mut out);
     match result {
@@ -87,28 +93,44 @@ pub fn run_platform(args: &PlatformArgs) -> i32 {
     }
 }
 
-/// `KRISHIV_PLATFORM_DIR`, else `$HOME/krishiv`.
+/// `KRISHIV_PLATFORM_DIR`, else `$HOME/krishiv` (`%USERPROFILE%\krishiv` on Windows).
 fn default_dir() -> Option<PathBuf> {
-    std::env::var_os("KRISHIV_PLATFORM_DIR")
-        .filter(|d| !d.is_empty())
-        .map(PathBuf::from)
-        .or_else(|| {
-            std::env::var_os("HOME")
-                .filter(|h| !h.is_empty())
-                .map(|h| PathBuf::from(h).join("krishiv"))
-        })
+    let var = |name: &str| std::env::var_os(name).filter(|v| !v.is_empty());
+    var("KRISHIV_PLATFORM_DIR").map(PathBuf::from).or_else(|| {
+        let home = if cfg!(windows) {
+            var("USERPROFILE")
+        } else {
+            var("HOME")
+        };
+        home.map(|h| PathBuf::from(h).join("krishiv"))
+    })
+}
+
+/// The exit code a program's status stands for: its code, else 128 + the signal that ended it (Unix).
+fn exit_code(status: std::process::ExitStatus) -> i32 {
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::ExitStatusExt;
+        if let Some(signal) = status.signal() {
+            return 128 + signal;
+        }
+    }
+    status.code().unwrap_or(EXIT_FAILED)
 }
 
 fn run_program(program: &Path, words: &[String], capture: bool) -> std::io::Result<(i32, String)> {
     let mut cmd = Command::new(program);
-    cmd.args(words).stdin(Stdio::null());
+    // The host command works on the machine, not the API: it has no use for the API token.
+    cmd.args(words)
+        .stdin(Stdio::null())
+        .env_remove("KRISHIV_TOKEN");
     if capture {
         let output = cmd.stderr(Stdio::inherit()).output()?;
-        let code = output.status.code().unwrap_or(EXIT_FAILED);
+        let code = exit_code(output.status);
         Ok((code, String::from_utf8_lossy(&output.stdout).into_owned()))
     } else {
         let status = cmd.status()?;
-        Ok((status.code().unwrap_or(EXIT_FAILED), String::new()))
+        Ok((exit_code(status), String::new()))
     }
 }
 
@@ -122,6 +144,17 @@ pub(crate) fn platform(
     let dir = dir.ok_or_else(|| {
         PlatformError::Usage("no home folder; name the installation with --dir".to_owned())
     })?;
+    // An empty folder would look up the marker and the host command in the working directory, and run a bare
+    // `krishiv` found through PATH.
+    if dir.as_os_str().is_empty() {
+        return Err(PlatformError::Usage(
+            "--dir is empty; name the installation's folder".to_owned(),
+        ));
+    }
+    let dir = std::path::absolute(dir).map_err(|e| {
+        PlatformError::Usage(format!("cannot make {} absolute: {e}", dir.display()))
+    })?;
+    let dir = dir.as_path();
     let form = read_form(dir)?;
     let host = dir.join("krishiv");
     let words: Vec<String> = match &args.command {
@@ -167,6 +200,7 @@ pub(crate) fn platform(
             host.display()
         )));
     }
+    trusted(dir, &host)?;
     let status = matches!(args.command, PlatformCommand::Status);
     let (code, stdout) = runner(&host, &words, status)
         .map_err(|e| PlatformError::Other(format!("cannot run {}: {e}", host.display())))?;
@@ -178,21 +212,91 @@ pub(crate) fn platform(
             words.join(" ")
         )));
     }
+    match code {
+        0 | EXIT_FAILED => {}
+        EXIT_INTERRUPTED => return Ok(code),
+        _ if code > 128 => {
+            return Err(PlatformError::Other(format!(
+                "{} was ended by signal {}",
+                host.display(),
+                code - 128
+            )));
+        }
+        _ => {
+            return Err(PlatformError::Other(format!(
+                "{} `{}` exited with {code}",
+                host.display(),
+                words.join(" ")
+            )));
+        }
+    }
     if status {
         print_status(&stdout, args.json, out)?;
     }
     Ok(code)
 }
 
+/// The exit code after Ctrl-C (128 + SIGINT).
+const EXIT_INTERRUPTED: i32 = 130;
+
+/// On Unix, refuses to run `host` unless the folder, the host command and (when it is a link) the file it
+/// points to and that file's folder each belong to this user or to root and are writable by no one else: a
+/// host command another user can replace would run their code as you. Elsewhere it checks nothing.
+fn trusted(dir: &Path, host: &Path) -> Result<(), PlatformError> {
+    #[cfg(unix)]
+    {
+        let target = std::fs::canonicalize(host)
+            .map_err(|e| PlatformError::Other(format!("cannot resolve {}: {e}", host.display())))?;
+        let mut paths = vec![dir.to_path_buf(), host.to_path_buf(), target.clone()];
+        if let Some(parent) = target.parent() {
+            paths.push(parent.to_path_buf());
+        }
+        let me = rustix::process::getuid().as_raw();
+        for path in paths {
+            check_owner(&path, me)?;
+        }
+    }
+    let _ = (dir, host);
+    Ok(())
+}
+
+/// `path` (not following a link) belongs to `me` or root and is not writable by group or others. A link's own
+/// mode is not checked: no system uses it.
+#[cfg(unix)]
+fn check_owner(path: &Path, me: u32) -> Result<(), PlatformError> {
+    use std::os::unix::fs::MetadataExt;
+    let meta = std::fs::symlink_metadata(path)
+        .map_err(|e| PlatformError::Other(format!("cannot read {}: {e}", path.display())))?;
+    if meta.uid() != me && meta.uid() != 0 {
+        return Err(PlatformError::Other(format!(
+            "{} belongs to user {}, not to you or root; it is not run",
+            path.display(),
+            meta.uid()
+        )));
+    }
+    if !meta.file_type().is_symlink() && meta.mode() & 0o022 != 0 {
+        return Err(PlatformError::Other(format!(
+            "{} is writable by group or others (mode {:o}); it is not run until that is removed (chmod go-w)",
+            path.display(),
+            meta.mode() & 0o7777
+        )));
+    }
+    Ok(())
+}
+
 /// The form in `<dir>/.install.json`; a folder without one is no installation.
 fn read_form(dir: &Path) -> Result<Form, PlatformError> {
     let marker = dir.join(".install.json");
-    let text = std::fs::read_to_string(&marker).map_err(|_| {
-        PlatformError::NotFound(format!(
-            "no Krishiv platform is installed at {} (no .install.json); install it with install.sh, or name \
-             the folder with --dir",
-            dir.display()
-        ))
+    let text = std::fs::read_to_string(&marker).map_err(|e| {
+        if e.kind() == std::io::ErrorKind::NotFound {
+            PlatformError::NotFound(format!(
+                "no Krishiv platform is installed at {} (no .install.json); install it with install.sh, or \
+                 name the folder with --dir",
+                dir.display()
+            ))
+        } else {
+            PlatformError::Other(format!("cannot read {}: {e}", marker.display()))
+        }
     })?;
     let doc: Value = serde_json::from_str(text.trim())
         .map_err(|e| PlatformError::Other(format!("{} is not JSON: {e}", marker.display())))?;
@@ -277,6 +381,14 @@ mod tests {
         )
         .unwrap();
         std::fs::write(dir.path().join("krishiv"), "#!/bin/sh\n").unwrap();
+        // Writable by the owner only, whatever the umask: the host command is refused otherwise.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            for p in [dir.path().to_path_buf(), dir.path().join("krishiv")] {
+                std::fs::set_permissions(p, std::fs::Permissions::from_mode(0o755)).unwrap();
+            }
+        }
         dir
     }
 
@@ -405,6 +517,98 @@ mod tests {
         let e = result.unwrap_err();
         assert_eq!(e.exit_code(), EXIT_FAILED);
         assert!(e.to_string().contains("does not have the command"), "{e}");
+    }
+
+    #[test]
+    fn an_empty_dir_is_refused_and_a_relative_one_made_absolute() {
+        let (result, calls, _) = run_with(&args(PlatformCommand::Status), Path::new(""), (0, ""));
+        assert_eq!(result.unwrap_err().exit_code(), EXIT_USAGE);
+        assert!(calls.is_empty());
+
+        let dir = install("compose");
+        let parent = dir.path().parent().unwrap();
+        let name = dir.path().file_name().unwrap();
+        let cwd = std::env::current_dir().unwrap();
+        let relative: PathBuf = std::iter::repeat_n("..", cwd.components().count())
+            .collect::<PathBuf>()
+            .join(parent.strip_prefix("/").unwrap_or(parent))
+            .join(name);
+        assert!(relative.is_relative());
+        let (result, calls, _) = run_with(&args(PlatformCommand::Start), &relative, (0, ""));
+        assert_eq!(result.unwrap(), 0);
+        assert!(calls[0].0.is_absolute(), "{:?}", calls[0].0);
+    }
+
+    #[test]
+    fn host_exit_codes_other_than_0_1_and_130_fail_with_the_code() {
+        let dir = install("compose");
+        for (code, want) in [
+            (0, Ok(0)),
+            (1, Ok(1)),
+            (130, Ok(130)),
+            (2, Err("exited with 2")),
+            (137, Err("ended by signal 9")),
+        ] {
+            let (result, _, _) = run_with(&args(PlatformCommand::Start), dir.path(), (code, ""));
+            match (result, want) {
+                (Ok(got), Ok(w)) => assert_eq!(got, w),
+                (Err(e), Err(w)) => {
+                    assert_eq!(e.exit_code(), EXIT_FAILED);
+                    assert!(e.to_string().contains(w), "{e}");
+                }
+                (got, w) => panic!("{code}: {got:?} vs {w:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn an_unreadable_marker_is_not_called_missing() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir(dir.path().join(".install.json")).unwrap();
+        let (result, _, _) = run_with(&args(PlatformCommand::Status), dir.path(), (0, ""));
+        let e = result.unwrap_err();
+        assert_eq!(e.exit_code(), EXIT_FAILED, "{e}");
+        assert!(e.to_string().contains("cannot read"), "{e}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_host_command_others_can_write_is_not_run() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = install("compose");
+        let host = dir.path().join("krishiv");
+        std::fs::set_permissions(&host, std::fs::Permissions::from_mode(0o757)).unwrap();
+        let (result, calls, _) = run_with(&args(PlatformCommand::Start), dir.path(), (0, ""));
+        let e = result.unwrap_err();
+        assert!(e.to_string().contains("writable by group or others"), "{e}");
+        assert!(calls.is_empty());
+
+        // A link is judged by what it points to.
+        std::fs::set_permissions(&host, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let other = tempfile::tempdir().unwrap();
+        std::fs::set_permissions(other.path(), std::fs::Permissions::from_mode(0o777)).unwrap();
+        let real = other.path().join("krishiv");
+        std::fs::rename(&host, &real).unwrap();
+        std::os::unix::fs::symlink(&real, &host).unwrap();
+        let (result, calls, _) = run_with(&args(PlatformCommand::Start), dir.path(), (0, ""));
+        let e = result.unwrap_err();
+        let target_dir = std::fs::canonicalize(other.path()).unwrap();
+        assert!(
+            e.to_string().contains(&target_dir.display().to_string()),
+            "{e}"
+        );
+        assert!(e.to_string().contains("writable by group or others"), "{e}");
+        assert!(calls.is_empty());
+
+        std::fs::set_permissions(other.path(), std::fs::Permissions::from_mode(0o755)).unwrap();
+        let (result, calls, _) = run_with(&args(PlatformCommand::Start), dir.path(), (0, ""));
+        assert_eq!(result.unwrap(), 0);
+        assert_eq!(calls.len(), 1);
+
+        // The folder itself.
+        std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o770)).unwrap();
+        let (result, _, _) = run_with(&args(PlatformCommand::Start), dir.path(), (0, ""));
+        assert!(result.is_err());
     }
 
     /// The real process path: a host command that is a shell script.

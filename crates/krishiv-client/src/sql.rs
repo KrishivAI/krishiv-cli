@@ -5,6 +5,7 @@
 //! JSON lines. The engine's local `krishiv sql` is not here: this module only talks to a platform.
 
 use std::io::{ErrorKind, Read, Write};
+use std::sync::Mutex;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde_json::{Value, json};
@@ -30,6 +31,9 @@ const BUSY_RETRIES: u32 = 3;
 const BUSY_PAUSE: Duration = Duration::from_secs(2);
 /// Pages read at most, so a server that keeps answering a next page cannot keep the command running.
 const MAX_PAGES: usize = 100_000;
+/// The largest result page read: the platform answers pages of up to 16 MiB, but a single row may be up to
+/// 64 MiB and comes whole in its page; 1 MiB more for the columns, the token and the headers.
+const MAX_RESULT_PAGE_BYTES: usize = 65 * 1024 * 1024;
 /// Rows `-o table` and `-o json` hold in memory (they need the whole result before printing anything).
 const MAX_BUFFERED_ROWS: usize = 1_000_000;
 
@@ -66,8 +70,9 @@ pub struct SqlArgs {
     /// The compute the statement runs on (started when stopped). Default `KRISHIV_COMPUTE`.
     #[arg(short = 'c', long = "compute", value_name = "NAME")]
     pub(crate) compute: Option<String>,
-    /// The workspace, by name or id. Default `KRISHIV_WORKSPACE`, else `default`.
-    #[arg(short = 'w', long = "workspace", value_name = "NAME")]
+    /// The workspace, by name or id (`ws_...`). Default `KRISHIV_WORKSPACE`, else `default`. A name is
+    /// looked up among the workspaces you can see (`GET /api/v1/org/workspaces`) before the statement is sent.
+    #[arg(short = 'w', long = "workspace", value_name = "WORKSPACE")]
     pub(crate) workspace: Option<String>,
     /// The profile (default `KRISHIV_PROFILE`, else `default`).
     #[arg(short = 'p', long)]
@@ -111,7 +116,68 @@ pub(crate) struct SqlIo<'a> {
     pub(crate) pause: &'a mut dyn FnMut(Duration),
     /// The statement's id once the platform accepted it, so a later failure can name it.
     pub(crate) statement: Option<String>,
+    /// The statement a SIGINT or SIGTERM cancels: set once the platform accepted it, cleared when it ended.
+    pub(crate) running: &'a Mutex<Option<Running>>,
 }
+
+/// A statement the platform accepted and that has not ended: what `:cancel` needs.
+#[derive(Clone)]
+pub(crate) struct Running {
+    client: Client,
+    /// `/api/v1/w/{ws}/statements/{statement}`.
+    path: String,
+    id: String,
+    token: String,
+}
+
+/// The statement of this process's `krishiv sql --compute`, for the signal thread.
+static RUNNING: Mutex<Option<Running>> = Mutex::new(None);
+
+/// The time the cancel request may take before the process ends anyway.
+const CANCEL_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Sends `POST .../statements/{id}:cancel` once and says on `err` what came of it. Its failure changes nothing:
+/// the process ends with 130 either way.
+fn cancel(running: &Running, err: &mut dyn Write) {
+    let client = running.client.clone().with_timeout(CANCEL_TIMEOUT);
+    let url = format!("{}:cancel", running.path);
+    let outcome = match client.send("POST", &url, Some(&running.token), None) {
+        Ok(resp) if (200..300).contains(&resp.status) => "cancel sent".to_owned(),
+        Ok(resp) => format!("cancel refused ({})", resp.status),
+        Err(e) => format!("cancel not sent: {e}"),
+    };
+    // A closed stderr leaves only the exit code.
+    let _ = writeln!(err, "interrupted; statement {}: {outcome}", running.id);
+}
+
+/// From the first call on, a SIGINT or SIGTERM cancels the running statement (if any) and ends the process
+/// with exit code 130. The handling stays for the life of the process (a signal handler cannot be given back),
+/// so a later signal also ends it with 130. Not on Windows, where Ctrl-C ends the process without a cancel.
+fn cancel_on_interrupt() {
+    #[cfg(unix)]
+    {
+        static INSTALLED: std::sync::OnceLock<()> = std::sync::OnceLock::new();
+        INSTALLED.get_or_init(|| {
+            use signal_hook::consts::{SIGINT, SIGTERM};
+            // Without the handler the signals keep their default action: the process ends, no cancel.
+            let Ok(mut signals) = signal_hook::iterator::Signals::new([SIGINT, SIGTERM]) else {
+                return;
+            };
+            std::thread::spawn(move || {
+                if signals.forever().next().is_some() {
+                    let running = RUNNING.lock().ok().and_then(|mut r| r.take());
+                    if let Some(running) = running {
+                        cancel(&running, &mut std::io::stderr().lock());
+                    }
+                    std::process::exit(EXIT_INTERRUPTED);
+                }
+            });
+        });
+    }
+}
+
+/// The exit code after SIGINT or SIGTERM (128 + SIGINT, as a shell reports an interrupted command).
+const EXIT_INTERRUPTED: i32 = 130;
 
 impl std::fmt::Debug for SqlIo<'_> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -126,6 +192,7 @@ impl std::fmt::Debug for SqlIo<'_> {
 
 /// Runs `krishiv sql --compute`; the process exit code.
 pub fn run_sql(args: &SqlArgs) -> i32 {
+    cancel_on_interrupt();
     let var = |name: &str| std::env::var(name).ok().filter(|v| !v.is_empty());
     let mut out = std::io::BufWriter::new(std::io::stdout().lock());
     let mut err = std::io::stderr().lock();
@@ -141,8 +208,10 @@ pub fn run_sql(args: &SqlArgs) -> i32 {
         wait_seconds: WAIT_SECONDS,
         pause: &mut sleep,
         statement: None,
+        running: &RUNNING,
     };
     let result = sql(args, &mut io);
+    set_running(&RUNNING, None);
     let statement = io.statement.take();
     finish_sql(result, statement.as_deref(), args.json, &mut err)
 }
@@ -189,8 +258,8 @@ pub(crate) fn sql(args: &SqlArgs, io: &mut SqlIo<'_>) -> Result<(), PlatformErro
     })?;
     let client = client_for(&stored.host)?.with_timeout(POLL_TIMEOUT);
     let token = stored.token.as_str();
-    let ws = segment(&workspace);
-    let base = format!("/api/v1/w/{ws}/statements");
+    let ws = workspace_id(&client, token, &workspace, io.pause)?;
+    let base = format!("/api/v1/w/{}/statements", segment(&ws));
 
     let body = json!({"text": text, "compute": compute, "wait_timeout": io.wait_seconds});
     let mut last_poll = Instant::now();
@@ -209,6 +278,15 @@ pub(crate) fn sql(args: &SqlArgs, io: &mut SqlIo<'_>) -> Result<(), PlatformErro
         .ok_or_else(|| missing(&base, "id"))?;
     io.statement = Some(id.clone());
     let path = format!("{base}/{}", segment(&id));
+    set_running(
+        io.running,
+        Some(Running {
+            client: client.clone(),
+            path: path.clone(),
+            id: id.clone(),
+            token: token.to_owned(),
+        }),
+    );
     let mut unknown = 0;
     loop {
         match statement.get("state").and_then(Value::as_str) {
@@ -244,7 +322,10 @@ pub(crate) fn sql(args: &SqlArgs, io: &mut SqlIo<'_>) -> Result<(), PlatformErro
         let url = format!("{path}?wait_timeout={}", io.wait_seconds);
         statement = read(&client, &url, token, io.pause)?;
     }
+    // Ended: a signal from here on only ends the process.
+    set_running(io.running, None);
 
+    let pages = client.clone().with_max_response(MAX_RESULT_PAGE_BYTES);
     let mut out = Output::new(args.output());
     let mut page_token: Option<String> = None;
     for _ in 0..MAX_PAGES {
@@ -252,7 +333,7 @@ pub(crate) fn sql(args: &SqlArgs, io: &mut SqlIo<'_>) -> Result<(), PlatformErro
             None => format!("{path}/result"),
             Some(t) => format!("{path}/result?page_token={}", segment(t)),
         };
-        let page = read(&client, &url, token, io.pause)?;
+        let page = read(&pages, &url, token, io.pause)?;
         let page_rows = page
             .get("rows")
             .and_then(Value::as_array)
@@ -298,6 +379,92 @@ pub(crate) fn sql(args: &SqlArgs, io: &mut SqlIo<'_>) -> Result<(), PlatformErro
         Ok(()) => Ok(()),
         Err(stop) => stop.into_result(),
     }
+}
+
+fn set_running(slot: &Mutex<Option<Running>>, running: Option<Running>) {
+    // A poisoned lock means the signal thread panicked: there is nothing left to tell it.
+    if let Ok(mut r) = slot.lock() {
+        *r = running;
+    }
+}
+
+/// Pages of the workspace list read at most while looking up a name.
+const MAX_WORKSPACE_PAGES: usize = 100;
+
+/// Whether `text` has the shape of a workspace id: `ws_` and 26 lower-case Crockford base32 characters. No
+/// workspace name has that shape (the platform refuses one), so such a value is used as the id.
+fn is_workspace_id(text: &str) -> bool {
+    text.strip_prefix("ws_").is_some_and(|rest| {
+        rest.len() == 26
+            && rest.bytes().all(|b| {
+                b.is_ascii_digit()
+                    || (b.is_ascii_lowercase() && !matches!(b, b'i' | b'l' | b'o' | b'u'))
+            })
+    })
+}
+
+/// The id of the workspace `name`: the value itself when it is an id, else the workspace of that name among
+/// those the caller can see. The statements routes take only an id. The platform compares names after Unicode
+/// case folding and NFC; this looks for the name as written first, then for one equal ignoring case (Unicode
+/// lower case), which finds the same workspace for every name that is already in NFC. A name the workspace
+/// had before a rename is not found here: the error says to use the id.
+fn workspace_id(
+    client: &Client,
+    token: &str,
+    name: &str,
+    pause: &mut dyn FnMut(Duration),
+) -> Result<String, PlatformError> {
+    if is_workspace_id(name) {
+        return Ok(name.to_owned());
+    }
+    let lower = name.to_lowercase();
+    let mut folded = None;
+    let mut page_token: Option<String> = None;
+    for _ in 0..MAX_WORKSPACE_PAGES {
+        let url = match &page_token {
+            None => "/api/v1/org/workspaces?page_size=1000".to_owned(),
+            Some(t) => format!(
+                "/api/v1/org/workspaces?page_size=1000&page_token={}",
+                segment(t)
+            ),
+        };
+        let page = read(client, &url, token, pause)?;
+        let items = page
+            .get("items")
+            .and_then(Value::as_array)
+            .ok_or_else(|| missing(&url, "items"))?;
+        for item in items {
+            let field = |k: &str| item.get(k).and_then(Value::as_str);
+            let (Some(id), Some(item_name)) = (field("id"), field("name")) else {
+                return Err(missing(&url, "items[].id"));
+            };
+            if item_name == name {
+                return Ok(api::clean(id));
+            }
+            if folded.is_none() && item_name.to_lowercase() == lower {
+                folded = Some(api::clean(id));
+            }
+        }
+        page_token = page
+            .get("next_page_token")
+            .and_then(Value::as_str)
+            .filter(|t| !t.is_empty())
+            .map(str::to_owned);
+        if page_token.is_none() {
+            break;
+        }
+    }
+    if page_token.is_some() && folded.is_none() {
+        return Err(PlatformError::Other(format!(
+            "the workspace list has more than {MAX_WORKSPACE_PAGES} pages; give the workspace's id (`ws_...`)"
+        )));
+    }
+    folded.ok_or_else(|| {
+        PlatformError::NotFound(format!(
+            "no workspace named `{}` that you can see; give its id (`ws_...`) with --workspace",
+            api::clean(name)
+        ))
+    })
 }
 
 /// A `GET` of the statement's state or a result page, retried when the platform is busy (429, 503).
@@ -688,12 +855,30 @@ mod tests {
         env
     }
 
+    const WS: &str = "ws_01jde6x3rgf8xsrbaebxn7q34x";
+
+    /// A page of `GET /api/v1/org/workspaces`.
+    fn workspaces(items: &[(&str, &str)], next: Option<&str>) -> Reply {
+        let items: Vec<Value> = items
+            .iter()
+            .map(|(id, name)| {
+                json!({"id": id, "name": name, "endpoint_label": "x", "state": "active",
+                       "version": 1, "created_at": "2026-12-09T00:00:00Z"})
+            })
+            .collect();
+        let mut body = json!({"items": items});
+        if let Some(t) = next {
+            body["next_page_token"] = json!(t);
+        }
+        Reply::json(200, &body)
+    }
+
     fn args(sql: &str) -> SqlArgs {
         SqlArgs {
             execute: Some(sql.to_owned()),
             file: None,
             compute: Some("main".to_owned()),
-            workspace: None,
+            workspace: Some(WS.to_owned()),
             profile: None,
             format: None,
             json: false,
@@ -731,6 +916,7 @@ mod tests {
             wait_seconds: 0,
             pause: &mut pause,
             statement: None,
+            running: &Mutex::new(None),
         };
         let result = sql(args, &mut io);
         let statement = io.statement.take();
@@ -763,6 +949,10 @@ mod tests {
     fn runs_polls_and_reads_every_page() {
         let dir = tempfile::tempdir().unwrap();
         let fake = Fake::start(vec![
+            workspaces(
+                &[("ws_01jde6x3rgf8xsrbaebxn7q34y", "Acme"), (WS, "default")],
+                None,
+            ),
             statement("pending"),
             statement("running"),
             statement("succeeded"),
@@ -770,7 +960,9 @@ mod tests {
             page(&json!([[2, null]]), None),
         ]);
         let env = signed_in(dir.path(), &fake.url());
-        let (code, out, err) = run_with(&args("select 1"), env);
+        let mut a = args("select 1");
+        a.workspace = None;
+        let (code, out, err) = run_with(&a, env);
         assert_eq!(code, 0, "{err}");
         assert_eq!(
             out,
@@ -781,14 +973,15 @@ mod tests {
         assert_eq!(
             lines,
             [
-                "POST /api/v1/w/default/statements",
-                "GET /api/v1/w/default/statements/stmt_1?wait_timeout=0",
-                "GET /api/v1/w/default/statements/stmt_1?wait_timeout=0",
-                "GET /api/v1/w/default/statements/stmt_1/result",
-                "GET /api/v1/w/default/statements/stmt_1/result?page_token=c%2F2",
+                "GET /api/v1/org/workspaces?page_size=1000",
+                "POST /api/v1/w/ws_01jde6x3rgf8xsrbaebxn7q34x/statements",
+                "GET /api/v1/w/ws_01jde6x3rgf8xsrbaebxn7q34x/statements/stmt_1?wait_timeout=0",
+                "GET /api/v1/w/ws_01jde6x3rgf8xsrbaebxn7q34x/statements/stmt_1?wait_timeout=0",
+                "GET /api/v1/w/ws_01jde6x3rgf8xsrbaebxn7q34x/statements/stmt_1/result",
+                "GET /api/v1/w/ws_01jde6x3rgf8xsrbaebxn7q34x/statements/stmt_1/result?page_token=c%2F2",
             ]
         );
-        let body: Value = serde_json::from_str(&reqs[0].body).unwrap();
+        let body: Value = serde_json::from_str(&reqs[1].body).unwrap();
         assert_eq!(
             body,
             json!({"text": "select 1", "compute": "main", "wait_timeout": 0})
@@ -817,13 +1010,12 @@ mod tests {
             let env = signed_in(dir.path(), &fake.url());
             let mut a = args("select 1");
             a.format = Some(format);
-            a.workspace = Some("sales team".to_owned());
             let (code, out, err) = run_with(&a, env);
             assert_eq!(code, 0, "{err}");
             assert_eq!(out, want, "{format:?}");
             assert_eq!(
                 fake.requests()[0].line(),
-                "POST /api/v1/w/sales%20team/statements"
+                "POST /api/v1/w/ws_01jde6x3rgf8xsrbaebxn7q34x/statements"
             );
         }
     }
@@ -915,6 +1107,169 @@ mod tests {
         let (code, _, err) = run_with(&args("select 1"), env);
         assert_eq!(code, EXIT_AUTH, "{err}");
         assert!(err.contains("krishiv login"), "{err}");
+    }
+
+    #[test]
+    fn a_workspace_name_is_looked_up_across_pages_exact_name_first() {
+        let other = "ws_01jde6x3rgf8xsrbaebxn7q34y";
+        let dir = tempfile::tempdir().unwrap();
+        let fake = Fake::start(vec![
+            workspaces(&[(other, "sales team")], Some("p/2")),
+            workspaces(&[(WS, "Sales Team")], None),
+            statement("succeeded"),
+            page(&json!([]), None),
+        ]);
+        let env = signed_in(dir.path(), &fake.url());
+        let mut a = args("select 1");
+        a.workspace = Some("Sales Team".to_owned());
+        let (code, _, err) = run_with(&a, env);
+        assert_eq!(code, 0, "{err}");
+        let lines: Vec<String> = fake
+            .requests()
+            .iter()
+            .map(crate::fake::Request::line)
+            .collect();
+        assert_eq!(
+            lines[1],
+            "GET /api/v1/org/workspaces?page_size=1000&page_token=p%2F2"
+        );
+        assert_eq!(lines[2], format!("POST /api/v1/w/{WS}/statements"));
+    }
+
+    #[test]
+    fn a_workspace_name_matches_ignoring_case_or_is_not_found() {
+        let dir = tempfile::tempdir().unwrap();
+        let fake = Fake::start(vec![
+            workspaces(&[(WS, "Ünits")], None),
+            statement("succeeded"),
+            page(&json!([]), None),
+        ]);
+        let env = signed_in(dir.path(), &fake.url());
+        let mut a = args("select 1");
+        a.workspace = Some("üNITS".to_owned());
+        let (code, _, err) = run_with(&a, env);
+        assert_eq!(code, 0, "{err}");
+        assert_eq!(
+            fake.requests()[1].line(),
+            format!("POST /api/v1/w/{WS}/statements")
+        );
+
+        let fake = Fake::start(vec![workspaces(&[(WS, "default")], None)]);
+        let env = signed_in(dir.path(), &fake.url());
+        a.workspace = Some("nope".to_owned());
+        let (code, _, err) = run_with(&a, env);
+        assert_eq!(code, EXIT_NOT_FOUND, "{err}");
+        assert!(err.contains("`nope`") && err.contains("ws_..."), "{err}");
+        assert_eq!(fake.requests().len(), 1);
+    }
+
+    #[test]
+    fn workspace_id_shape() {
+        assert!(is_workspace_id(WS));
+        for not in [
+            "ws_",
+            "default",
+            "ws_01JDE6X3RGF8XSRBAEBXN7Q34X",
+            "ws_01jde6x3rgf8xsrbaebxn7q34i",
+            "ws_01jde6x3rgf8xsrbaebxn7q34",
+            "wx_01jde6x3rgf8xsrbaebxn7q34x",
+        ] {
+            assert!(!is_workspace_id(not), "{not}");
+        }
+    }
+
+    #[test]
+    fn the_running_statement_is_known_until_it_ends_and_cancel_posts_once() {
+        let dir = tempfile::tempdir().unwrap();
+        // The second poll fails: the statement is still running, so a signal now would cancel it.
+        let fake = Fake::start(vec![statement("running"), Reply::json(500, &json!({}))]);
+        let env = signed_in(dir.path(), &fake.url());
+        let slot = Mutex::new(None);
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        let mut stdin: &[u8] = b"";
+        let mut pause = |_| {};
+        let mut io = SqlIo {
+            env: env.clone(),
+            compute: None,
+            workspace: None,
+            out: &mut out,
+            err: &mut err,
+            stdin: &mut stdin,
+            wait_seconds: 0,
+            pause: &mut pause,
+            statement: None,
+            running: &slot,
+        };
+        assert!(sql(&args("select 1"), &mut io).is_err());
+        let running = slot
+            .lock()
+            .unwrap()
+            .take()
+            .expect("the statement is running");
+        assert_eq!(running.id, "stmt_1");
+
+        let fake = Fake::start(vec![statement("cancelled")]);
+        let running = Running {
+            client: api::client_for(&fake.url()).unwrap(),
+            ..running
+        };
+        let mut err = Vec::new();
+        cancel(&running, &mut err);
+        let reqs = fake.requests();
+        assert_eq!(reqs.len(), 1);
+        assert_eq!(
+            reqs[0].line(),
+            format!("POST /api/v1/w/{WS}/statements/stmt_1:cancel")
+        );
+        assert_eq!(reqs[0].bearer.as_deref(), Some("kcli_t"));
+        assert_eq!(
+            String::from_utf8(err).unwrap(),
+            "interrupted; statement stmt_1: cancel sent\n"
+        );
+
+        // A statement that ended leaves nothing to cancel.
+        let fake = Fake::start(vec![statement("succeeded"), page(&json!([]), None)]);
+        let env = signed_in(dir.path(), &fake.url());
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        let mut io = SqlIo {
+            env,
+            compute: None,
+            workspace: None,
+            out: &mut out,
+            err: &mut err,
+            stdin: &mut stdin,
+            wait_seconds: 0,
+            pause: &mut pause,
+            statement: None,
+            running: &slot,
+        };
+        sql(&args("select 1"), &mut io).unwrap();
+        assert!(slot.lock().unwrap().is_none());
+    }
+
+    #[test]
+    fn a_result_page_over_8_mib_is_read() {
+        let dir = tempfile::tempdir().unwrap();
+        let big = "x".repeat(9 * 1024 * 1024);
+        let fake = Fake::start(vec![statement("succeeded"), page(&json!([[1, big]]), None)]);
+        let env = signed_in(dir.path(), &fake.url());
+        let mut a = args("select 1");
+        a.format = Some(Format::Csv);
+        let (code, out, err) = run_with(&a, env);
+        assert_eq!(code, 0, "{err}");
+        assert_eq!(out.len(), "id,name\n1,\n".len() + big.len());
+
+        // Every other answer keeps the 8 MiB cap.
+        let fake = Fake::start(vec![Reply::json(
+            200,
+            &json!({"id": "stmt_1", "state": "running", "pad": big}),
+        )]);
+        let env = signed_in(dir.path(), &fake.url());
+        let (code, _, err) = run_with(&a, env);
+        assert_eq!(code, 1, "{err}");
+        assert!(err.contains("larger than 8388608 bytes"), "{err}");
     }
 
     #[test]

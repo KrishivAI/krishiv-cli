@@ -15,7 +15,8 @@ use std::time::Duration;
 use rustls::pki_types::{CertificateDer, ServerName};
 use rustls::{ClientConfig, ClientConnection, StreamOwned};
 
-/// The largest response this client reads (headers and body); the platform's answers are small.
+/// The largest response a client reads by default (headers and body); the platform's answers are small, except a
+/// result page, whose client raises it with [`Client::with_max_response`].
 const MAX_RESPONSE_BYTES: usize = 8 * 1024 * 1024;
 
 /// A platform address: scheme, host, port and an optional path prefix.
@@ -174,10 +175,13 @@ pub(crate) fn is_loopback(host: &str) -> bool {
 }
 
 /// The client: a base address, a timeout and the TLS setup.
+#[derive(Clone)]
 pub(crate) struct Client {
     base: BaseUrl,
     timeout: Duration,
     tls: Option<Arc<ClientConfig>>,
+    /// The largest response read, headers and body.
+    max_response: usize,
 }
 
 impl Client {
@@ -209,7 +213,12 @@ impl Client {
         } else {
             None
         };
-        Ok(Self { base, timeout, tls })
+        Ok(Self {
+            base,
+            timeout,
+            tls,
+            max_response: MAX_RESPONSE_BYTES,
+        })
     }
 
     /// The address this client talks to.
@@ -221,6 +230,13 @@ impl Client {
     #[must_use]
     pub(crate) fn with_timeout(mut self, timeout: Duration) -> Self {
         self.timeout = timeout;
+        self
+    }
+
+    /// The same client reading responses of up to `bytes` (headers and body).
+    #[must_use]
+    pub(crate) fn with_max_response(mut self, bytes: usize) -> Self {
+        self.max_response = bytes;
         self
     }
 
@@ -280,9 +296,10 @@ impl Client {
                     .map_err(|e| HttpError::Tls(e.to_string()))?;
                 let conn = ClientConnection::new(Arc::clone(config), name)
                     .map_err(|e| HttpError::Tls(e.to_string()))?;
-                exchange(StreamOwned::new(conn, tcp), &request).map_err(io_err)?
+                exchange(StreamOwned::new(conn, tcp), &request, self.max_response)
+                    .map_err(io_err)?
             }
-            None => exchange(tcp, &request).map_err(io_err)?,
+            None => exchange(tcp, &request, self.max_response).map_err(io_err)?,
         };
         parse_response(&raw).map_err(|why| HttpError::BadResponse(authority.clone(), why))
     }
@@ -330,10 +347,10 @@ impl Client {
     }
 }
 
-/// Writes the request and reads the answer, at most [`MAX_RESPONSE_BYTES`]: up to the end its framing gives
+/// Writes the request and reads the answer, at most `max` bytes: up to the end its framing gives
 /// (`Content-Length` or the last chunk), so a server that keeps the connection open costs nothing, else until
 /// the server closes.
-fn exchange(mut stream: impl Read + Write, request: &[u8]) -> io::Result<Vec<u8>> {
+fn exchange(mut stream: impl Read + Write, request: &[u8], max: usize) -> io::Result<Vec<u8>> {
     stream.write_all(request)?;
     stream.flush()?;
     let mut raw = Vec::new();
@@ -344,10 +361,10 @@ fn exchange(mut stream: impl Read + Write, request: &[u8]) -> io::Result<Vec<u8>
             Ok(0) => break,
             Ok(n) => {
                 raw.extend_from_slice(&chunk[..n]);
-                if raw.len() > MAX_RESPONSE_BYTES {
+                if raw.len() > max {
                     return Err(io::Error::new(
                         io::ErrorKind::InvalidData,
-                        "the response is too large",
+                        format!("the response is larger than {max} bytes"),
                     ));
                 }
                 if scan.framing(&raw) == Framing::Whole {
