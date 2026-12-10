@@ -16,6 +16,10 @@ pub(crate) mod token_store;
 pub(crate) mod account;
 #[cfg(feature = "commands")]
 pub(crate) mod login;
+#[cfg(feature = "commands")]
+pub(crate) mod platform;
+#[cfg(feature = "commands")]
+pub(crate) mod sql;
 
 #[cfg(test)]
 #[cfg(feature = "commands")]
@@ -26,6 +30,8 @@ mod fake;
 pub mod commands {
     pub use crate::account::{LogoutArgs, WhoamiArgs, run_logout, run_whoami};
     pub use crate::login::{LoginArgs, run_login};
+    pub use crate::platform::{InitArgs, PlatformArgs, PlatformCommand, run_platform};
+    pub use crate::sql::{Format, SqlArgs, run_sql};
 }
 
 /// The version of this crate, as sent in the `User-Agent` header.
