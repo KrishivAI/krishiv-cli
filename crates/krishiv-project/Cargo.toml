@@ -1,0 +1,24 @@
+[package]
+name = "krishiv-project"
+description = "Projects as code for Krishiv: the krishiv.yaml model, plans and the init, dev, plan, deploy and rollback commands"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+authors.workspace = true
+# Draft: shapes only until the commands work end to end.
+publish = false
+
+[dependencies]
+clap = { workspace = true, optional = true }
+thiserror.workspace = true
+
+[features]
+default = ["commands"]
+# The command library (`init`, `dev`, `plan`, `deploy`, `rollback` and their flags) for a binary built with clap.
+commands = ["dep:clap"]
+
+[lints]
+workspace = true
