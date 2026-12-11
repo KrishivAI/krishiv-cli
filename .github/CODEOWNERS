@@ -2,6 +2,8 @@
 *                     @techgopal
 
 # Authentication and token storage need the same owner's review.
-/crates/krishiv-client/src/auth/   @techgopal
-/crates/krishiv-client/src/token/  @techgopal
+/crates/krishiv-client/src/login.rs        @techgopal
+/crates/krishiv-client/src/token_store.rs  @techgopal
+/crates/krishiv-client/src/http.rs         @techgopal
+/crates/krishiv-client/src/account.rs      @techgopal
 /.github/                          @techgopal
