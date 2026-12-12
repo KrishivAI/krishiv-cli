@@ -382,8 +382,11 @@ dependencies = [
 name = "krishiv-project"
 version = "0.1.0"
 dependencies = [
+ "aws-lc-rs",
  "clap",
+ "krishiv-client",
  "saphyr-parser",
+ "serde_json",
  "tempfile",
  "thiserror",
 ]

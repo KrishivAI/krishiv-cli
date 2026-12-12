@@ -82,6 +82,24 @@ pub enum ParamKind {
     Integer,
 }
 
+impl ParamKind {
+    /// What a value of this kind must be, when `value` is not.
+    pub(crate) fn refuses(self, value: &str) -> Option<&'static str> {
+        let (ok, wanted) = match self {
+            Self::String => (true, "text"),
+            Self::Integer => (value.parse::<i64>().is_ok(), "a whole number"),
+            Self::Email => (
+                value
+                    .split_once('@')
+                    .is_some_and(|(user, host)| !user.is_empty() && host.contains('.'))
+                    && !value.contains(char::is_whitespace),
+                "an e-mail address",
+            ),
+        };
+        (!ok).then_some(wanted)
+    }
+}
+
 /// Where a project deploys to.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Target {

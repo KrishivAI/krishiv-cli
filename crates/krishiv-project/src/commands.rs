@@ -1,12 +1,15 @@
 // SPDX-License-Identifier: Apache-2.0
 //! The commands `krishiv init`, `dev`, `plan`, `deploy` and `rollback`, with their clap arguments.
 //!
-//! Each `run_*` returns the process exit code. Draft: every command but `init` and `dev` exits 1 with "not built yet".
+//! Each `run_*` returns the process exit code. Draft: `deploy` and `rollback` exit 1 with "not built yet".
 
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
+use krishiv_client::session::Session;
+
 use crate::ProjectError;
+use crate::remote::Connect;
 use crate::template::{TEMPLATES, Template};
 
 /// How often `krishiv dev` looks for changed files.
@@ -159,9 +162,27 @@ pub fn run_dev(args: &DevArgs, root: &Path, engine: &mut dyn crate::local::Local
     report(result, "dev")
 }
 
-/// Runs `krishiv plan`; the process exit code.
-pub fn run_plan(_args: &PlanArgs) -> i32 {
-    report(Err(ProjectError::NotBuilt("plan")), "plan")
+/// Runs `krishiv plan` on the project in the folder `root`, as whoever is signed in to the target's platform;
+/// the process exit code.
+pub fn run_plan(args: &PlanArgs, root: &Path) -> i32 {
+    let connect: &mut Connect<'_> = &mut |platform| Ok(Box::new(Session::open(platform)?));
+    run_plan_on(args, root, connect, &mut std::io::stdout())
+}
+
+/// As [`run_plan`], with the platform `connect` gives and the result on `out`.
+pub fn run_plan_on(
+    args: &PlanArgs,
+    root: &Path,
+    connect: &mut Connect<'_>,
+    out: &mut dyn Write,
+) -> i32 {
+    let result = crate::remote::plan(args, root, connect, out);
+    if let (true, Err(e)) = (args.json, &result) {
+        // A closed stderr leaves only the exit code to report the failure.
+        let _ = writeln!(std::io::stderr().lock(), "{}", e.to_json());
+        return e.exit_code().code();
+    }
+    report(result, "plan")
 }
 
 /// Runs `krishiv deploy`; the process exit code.

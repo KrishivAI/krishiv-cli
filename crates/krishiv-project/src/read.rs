@@ -227,21 +227,9 @@ fn param(node: Node) -> Read<Param> {
 }
 
 fn check_param(value: &str, kind: ParamKind, name: &str, line: usize) -> Read<()> {
-    let (ok, wanted) = match kind {
-        ParamKind::String => (true, ""),
-        ParamKind::Integer => (value.parse::<i64>().is_ok(), "a whole number"),
-        ParamKind::Email => (
-            value
-                .split_once('@')
-                .is_some_and(|(user, host)| !user.is_empty() && host.contains('.'))
-                && !value.contains(char::is_whitespace),
-            "an e-mail address",
-        ),
-    };
-    if ok {
-        Ok(())
-    } else {
-        Err(Fault::new(line, format!("`{name}` must be {wanted}")))
+    match kind.refuses(value) {
+        None => Ok(()),
+        Some(wanted) => Err(Fault::new(line, format!("`{name}` must be {wanted}"))),
     }
 }
 
@@ -260,7 +248,19 @@ fn target(project: &Project, node: Node) -> Read<Target> {
         ));
     }
     let workspace = f.required("workspace")?;
+    let line = workspace.line;
     let workspace = text_of(workspace, "workspace")?;
+    // It becomes one part of a request's path, so nothing that could name another path.
+    if !workspace.starts_with(|c: char| c.is_ascii_alphanumeric())
+        || !workspace
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+    {
+        return Err(Fault::new(
+            line,
+            "`workspace` must be a workspace's name: letters, digits, `-`, `_` and `.`",
+        ));
+    }
     let default = f.flag("default")?;
     let isolate = match f.take("isolate") {
         None => Isolation::None,
@@ -724,6 +724,11 @@ mod tests {
                 "targets:\n  dev: { platform: example.com, workspace: w }",
                 4,
                 "must be a URL",
+            ),
+            (
+                "targets:\n  dev: { platform: https://a, workspace: ../other }",
+                4,
+                "`workspace` must be a workspace's name",
             ),
             (
                 "targets:\n  dev: { platform: https://a, workspace: w, isolate: per-pr }",

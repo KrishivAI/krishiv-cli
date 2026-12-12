@@ -19,6 +19,19 @@ impl Version {
         .then(|| Self(text.to_owned()))
     }
 
+    /// The version of a bundle's bytes.
+    #[cfg(feature = "commands")]
+    pub(crate) fn of(bundle: &[u8]) -> Self {
+        use std::fmt::Write;
+        let digest = aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, bundle);
+        let mut text = "sha256:".to_owned();
+        for byte in digest.as_ref() {
+            // Writing to a `String` cannot fail.
+            let _ = write!(text, "{byte:02x}");
+        }
+        Self(text)
+    }
+
     /// The text form.
     #[must_use]
     pub fn as_str(&self) -> &str {
@@ -82,6 +95,20 @@ pub enum Action {
     Keep,
 }
 
+impl Action {
+    /// Reads the word the platform uses.
+    #[must_use]
+    pub fn parse(word: &str) -> Option<Self> {
+        match word {
+            "create" => Some(Self::Create),
+            "update" => Some(Self::Update),
+            "delete" => Some(Self::Delete),
+            "keep" => Some(Self::Keep),
+            _ => None,
+        }
+    }
+}
+
 /// A field changed outside the project.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Drift {
@@ -96,6 +123,15 @@ pub struct Drift {
 #[cfg(test)]
 mod tests {
     use super::Version;
+
+    #[cfg(feature = "commands")]
+    #[test]
+    fn a_version_is_the_sha256_of_the_bytes() {
+        assert_eq!(
+            Version::of(b"abc").as_str(),
+            "sha256:ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
+    }
 
     #[test]
     fn versions_are_sha256_content_addresses() {

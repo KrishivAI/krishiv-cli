@@ -2,14 +2,19 @@
 //! The laptop-to-deploy journey, one test per step, in the order a person takes them:
 //! init -> dev -> test -> plan -t staging -> deploy -t staging -> the run on the platform -> rollback.
 //!
-//! Draft: every step is ignored with the reason it waits for. A step is un-ignored in the commit that makes it
-//! pass; the platform steps run against a platform started by the test harness.
+//! Draft: a step that is not built is ignored with the reason it waits for. `plan` runs against a fake of the
+//! proposed routes; no platform serves them yet.
 
+use std::cell::RefCell;
 use std::path::Path;
+use std::rc::Rc;
 
-use krishiv_project::commands::{DevArgs, InitArgs, run_dev, run_init};
+use krishiv_client::session::{Answer, Body, Error};
+use krishiv_project::commands::{DevArgs, InitArgs, PlanArgs, run_dev, run_init, run_plan_on};
 use krishiv_project::local::{LocalData, LocalEngine, TaskOutput};
 use krishiv_project::manifest::{Project, Resource};
+use krishiv_project::remote::Platform;
+use serde_json::{Value, json};
 
 fn init(template: &str, dir: &Path, name: Option<&str>) -> i32 {
     run_init(&InitArgs {
@@ -275,15 +280,258 @@ fn step_2_dev_from_staging_reads_a_branch_and_drops_it() {
 #[ignore = "step 3 test: the project test format is not decided"]
 fn step_3_test_runs_the_project_checks() {}
 
-#[test]
-#[ignore = "step 4 plan: needs the platform's deployments:plan route"]
-fn step_4_first_plan_creates_every_resource() {
-    // `krishiv plan -t staging --json`: one Create per resource, in creation order; base is null.
+/// What the fake answers `deployments:plan` with, given the version the bundle was uploaded as.
+type Planner = dyn Fn(&str) -> (u16, Value);
+
+/// A platform with the proposed routes that records every request.
+#[derive(Clone)]
+struct FakePlatform {
+    plan: Rc<Planner>,
+    seen: Rc<RefCell<Vec<(String, Value)>>>,
+}
+
+impl FakePlatform {
+    fn new(plan: impl Fn(&str) -> (u16, Value) + 'static) -> Self {
+        Self {
+            plan: Rc::new(plan),
+            seen: Rc::default(),
+        }
+    }
+}
+
+impl Platform for FakePlatform {
+    fn send(&mut self, method: &str, path: &str, body: Body<'_>) -> Result<Answer, Error> {
+        let (body, (status, answer)) = match body {
+            Body::Json(doc) => (
+                doc.clone(),
+                (self.plan)(doc["bundle"].as_str().unwrap_or("")),
+            ),
+            Body::Bytes(kind, _) => (Value::from(kind), (201, Value::Null)),
+            Body::Empty => (Value::Null, (404, Value::Null)),
+        };
+        let line = format!("{method} {path}");
+        self.seen.borrow_mut().push((line, body));
+        Ok(Answer::new(status, answer.to_string().into_bytes()))
+    }
+}
+
+#[derive(clap::Parser)]
+struct PlanCli {
+    #[command(flatten)]
+    args: PlanArgs,
+}
+
+/// Runs `krishiv plan` with these flags; the exit code and what it printed.
+fn plan(root: &Path, platform: &FakePlatform, flags: &[&str]) -> (i32, String) {
+    let cli = <PlanCli as clap::Parser>::try_parse_from([&["plan"], flags].concat())
+        .unwrap_or_else(|e| unreachable!("{e}"));
+    let mut out = Vec::new();
+    let code = run_plan_on(
+        &cli.args,
+        root,
+        &mut |url| {
+            assert_eq!(url, "https://krishiv.example.com");
+            Ok(Box::new(platform.clone()))
+        },
+        &mut out,
+    );
+    (code, String::from_utf8_lossy(&out).into_owned())
+}
+
+fn first_plan(version: &str) -> (u16, Value) {
+    let create = |address: &str| json!({"address": address, "action": "create"});
+    let plan = json!({
+        "id": "plan_1",
+        "target": "staging",
+        "base": null,
+        "version": version,
+        "changes": [
+            create("schema/workspace.sales"),
+            create("table/workspace.sales.raw_orders"),
+            create("compute/etl-small"),
+            create("job/daily_revenue"),
+        ],
+        "drift": [],
+    });
+    (200, plan)
 }
 
 #[test]
-#[ignore = "step 4 plan: needs the platform's deployments:plan route"]
-fn step_4_plan_shows_drift_made_in_the_console() {}
+fn step_4_first_plan_creates_every_resource() {
+    let root = project();
+    let platform = FakePlatform::new(first_plan);
+    let file = root.path().join("p.json").display().to_string();
+    let flags = ["-t", "staging", "--out", file.as_str()];
+    let (code, text) = plan(root.path(), &platform, &flags);
+    assert_eq!(code, 0);
+
+    let seen = platform.seen.borrow().clone();
+    let [(upload, kind), (request, body)] = seen.as_slice() else {
+        unreachable!("an upload and a plan: {seen:?}")
+    };
+    let version = body["bundle"].as_str().unwrap_or("");
+    let project = "/api/v1/w/staging/projects/p";
+    assert_eq!(*upload, format!("PUT {project}/bundles/{version}"));
+    assert_eq!(kind, "application/x-tar");
+    assert_eq!(
+        *request,
+        format!("POST {project}/targets/staging/deployments:plan")
+    );
+    assert_eq!(body["params"], json!({}));
+
+    let short = &version[7..19];
+    let lines: Vec<_> = text.lines().map(str::to_owned).collect();
+    assert_eq!(
+        lines,
+        [
+            format!(
+                "Plan for `staging` (workspace `staging` on https://krishiv.example.com): first deploy, version {short}"
+            ),
+            "  + create schema/workspace.sales".to_owned(),
+            "  + create table/workspace.sales.raw_orders".to_owned(),
+            "  + create compute/etl-small".to_owned(),
+            "  + create job/daily_revenue".to_owned(),
+            "4 to create, 0 to update, 0 to delete, 0 unchanged, 0 to put back.".to_owned(),
+            format!(
+                "Plan written to {file}. To apply exactly this: krishiv deploy -t staging --plan {file}"
+            ),
+        ]
+    );
+
+    // The file and `--json` are the platform's plan as it is.
+    let parse = |text: &str| serde_json::from_str::<Value>(text).unwrap_or_default();
+    let saved = std::fs::read_to_string(&file).unwrap_or_default();
+    assert_eq!(parse(&saved), first_plan(version).1);
+    let (code, text) = plan(root.path(), &platform, &["--json"]);
+    assert_eq!((code, parse(&text)), (0, first_plan(version).1));
+}
+
+#[test]
+fn step_4_plan_shows_drift_made_in_the_console() {
+    let root = project();
+    let platform = FakePlatform::new(|version| {
+        let plan = json!({
+            "id": "plan_2",
+            "target": "staging",
+            "base": format!("sha256:{}", "0123456789abcdef".repeat(4)),
+            "version": version,
+            "changes": [
+                {"address": "compute/etl-small", "action": "keep", "fields": []},
+                {"address": "job/daily_revenue", "action": "update", "fields": ["trigger.cron", "retries"]},
+                {"address": "job/old", "action": "delete"},
+            ],
+            "drift": [
+                {"address": "compute/etl-small", "field": "size", "reason": "ana: month end\u{1b}[2J"},
+                {"address": "compute/etl-small", "field": "idle_stop", "reason": null},
+            ],
+        });
+        (200, plan)
+    });
+    let (code, text) = plan(root.path(), &platform, &[]);
+    assert_eq!(code, 0);
+    assert!(text.contains("): version 0123456789ab -> "), "{text}");
+    let lines: Vec<_> = text.lines().skip(1).collect();
+    assert_eq!(
+        lines,
+        [
+            "  ~ update job/daily_revenue: trigger.cron, retries",
+            "  - delete job/old",
+            "  ! put back compute/etl-small: size was changed outside the project (ana: month end[2J)",
+            "  ! put back compute/etl-small: idle_stop was changed outside the project (no reason recorded)",
+            "0 to create, 1 to update, 1 to delete, 1 unchanged, 2 to put back.",
+        ]
+    );
+}
+
+#[test]
+fn step_4_plan_of_what_is_deployed_changes_nothing() {
+    let root = project();
+    let platform = FakePlatform::new(|version| {
+        let (status, mut plan) = first_plan(version);
+        plan["base"] = json!(version);
+        plan["changes"] = json!([{"address": "job/daily_revenue", "action": "keep"}]);
+        (status, plan)
+    });
+    let (code, text) = plan(root.path(), &platform, &[]);
+    assert_eq!(code, 0);
+    assert!(text.ends_with("\nNothing to change.\n"), "{text}");
+}
+
+#[test]
+fn step_4_plan_refuses_an_answer_it_cannot_show_in_full() {
+    let root = project();
+    let change = |address: &str, action: &str, fields: Value| json!([{"address": address, "action": action, "fields": fields}]);
+    for (key, value) in [
+        ("changes", change("job/j", "replace", json!([]))),
+        ("changes", change("job/j", "update", json!([1]))),
+        ("changes", change("widget/x", "create", json!([]))),
+        ("drift", Value::Null),
+        (
+            "drift",
+            json!([{"address": "job/j", "field": "retries", "reason": 1}]),
+        ),
+        ("base", json!("v1")),
+        ("target", json!("prod")),
+        ("version", json!(format!("sha256:{}", "0".repeat(64)))),
+    ] {
+        let wrong = value.clone();
+        let platform = FakePlatform::new(move |version| {
+            let (status, mut plan) = first_plan(version);
+            plan[key] = wrong.clone();
+            (status, plan)
+        });
+        let result = plan(root.path(), &platform, &[]);
+        assert_eq!(result, (1, String::new()), "{key}: {value}");
+    }
+}
+
+#[test]
+fn step_4_plan_exits_with_the_platforms_error() {
+    let root = project();
+    for (status, code) in [(403, 4), (404, 5), (409, 6), (429, 3), (500, 1)] {
+        let platform = FakePlatform::new(move |_| (status, json!({"error": {"message": "no"}})));
+        for flags in [&[][..], &["--json"]] {
+            let result = plan(root.path(), &platform, flags);
+            assert_eq!(result, (code, String::new()), "{status}");
+        }
+    }
+}
+
+#[test]
+fn step_4_plan_checks_targets_and_params_before_it_connects() {
+    let root = project();
+    let yaml = std::fs::read_to_string(root.path().join("krishiv.yaml"))
+        .unwrap_or_else(|e| unreachable!("{e}"));
+    let params = "params:\n  owner: { type: email }\n  days: { type: integer, default: 7 }\n";
+    let yaml = yaml.replace("targets:\n", &format!("{params}targets:\n"));
+    write(root.path(), "krishiv.yaml", &yaml);
+    let platform = FakePlatform::new(first_plan);
+    let owner = "owner=ana@example.com";
+    for flags in [
+        &[][..],
+        &["--param", "owner"],
+        &["--param", "owner=ana"],
+        &["--param", owner, "--param", owner],
+        &["--param", owner, "--param", "days=many"],
+        &["--param", owner, "--param", "size=big"],
+        &["--param", owner, "-t", "qa"],
+    ] {
+        let result = plan(root.path(), &platform, flags);
+        assert_eq!(result, (2, String::new()), "{flags:?}");
+    }
+    assert!(platform.seen.borrow().is_empty());
+
+    let flags = ["--param", owner, "--param", "days=30"];
+    assert_eq!(plan(root.path(), &platform, &flags).0, 0);
+    assert_eq!(
+        platform.seen.borrow()[1].1["params"],
+        json!({"owner": "ana@example.com", "days": "30"})
+    );
+    let yaml = yaml.replace(", default: true", "");
+    write(root.path(), "krishiv.yaml", &yaml);
+    let result = plan(root.path(), &platform, &flags);
+    assert_eq!(result.0, 2, "no default target");
+}
 
 #[test]
 #[ignore = "step 5 deploy: needs the platform's deployments route"]

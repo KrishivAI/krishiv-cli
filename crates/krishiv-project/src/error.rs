@@ -27,6 +27,21 @@ impl ExitCode {
     pub fn code(self) -> i32 {
         self as i32
     }
+
+    /// The code with this number; any number not listed above is a plain failure.
+    #[cfg(feature = "commands")]
+    fn of(code: i32) -> Self {
+        [
+            Self::Usage,
+            Self::NotRun,
+            Self::Auth,
+            Self::NotFound,
+            Self::Conflict,
+        ]
+        .into_iter()
+        .find(|known| known.code() == code)
+        .unwrap_or(Self::Failed)
+    }
 }
 
 /// An error of a project command.
@@ -72,6 +87,10 @@ pub enum ProjectError {
     /// The command is part of the draft and not built yet.
     #[error("`krishiv {0}` is not built yet")]
     NotBuilt(&'static str),
+    /// The platform could not be reached, refused the sign-in, or answered with an error.
+    #[cfg(feature = "commands")]
+    #[error(transparent)]
+    Platform(#[from] krishiv_client::session::Error),
     /// Reading or writing a file failed.
     #[error("{path}: {source}")]
     Io {
@@ -84,6 +103,27 @@ pub enum ProjectError {
 }
 
 impl ProjectError {
+    /// The `--json` form, the same object for every `krishiv` command.
+    #[cfg(feature = "commands")]
+    pub(crate) fn to_json(&self) -> serde_json::Value {
+        if let Self::Platform(e) = self {
+            return e.to_json();
+        }
+        let code = match self.exit_code() {
+            ExitCode::Usage => "usage",
+            ExitCode::Conflict => "conflict",
+            _ => "failed",
+        };
+        serde_json::json!({"error": {
+            "code": code,
+            "class": null,
+            "sqlstate": null,
+            "message": self.to_string(),
+            "hint": null,
+            "request_id": null,
+        }})
+    }
+
     /// The exit code for this error.
     #[must_use]
     pub fn exit_code(&self) -> ExitCode {
@@ -92,6 +132,8 @@ impl ProjectError {
                 ExitCode::Usage
             }
             Self::Stale { .. } => ExitCode::Conflict,
+            #[cfg(feature = "commands")]
+            Self::Platform(e) => ExitCode::of(e.exit_code()),
             Self::Failed(_) | Self::NotBuilt(_) | Self::Io { .. } => ExitCode::Failed,
         }
     }
@@ -116,6 +158,21 @@ mod tests {
         .map(ExitCode::code)
         .collect();
         assert_eq!(codes, [0, 1, 2, 3, 4, 5, 6]);
+    }
+
+    #[cfg(feature = "commands")]
+    #[test]
+    fn the_json_form_has_every_field_of_a_platform_error() {
+        let doc = ProjectError::NoTarget("qa".into()).to_json();
+        let error = doc.get("error").and_then(serde_json::Value::as_object);
+        let keys: Vec<_> = error.into_iter().flat_map(|e| e.keys()).collect();
+        let answer = krishiv_client::session::Answer::new(404, Vec::new());
+        let platform = answer.ok().err().map(|e| ProjectError::from(e).to_json());
+        let platform = platform.as_ref().and_then(|d| d.get("error")?.as_object());
+        let platform_keys: Vec<_> = platform.into_iter().flat_map(|e| e.keys()).collect();
+        assert_eq!(keys, platform_keys);
+        assert_eq!(doc["error"]["code"], "usage");
+        assert_eq!(doc["error"]["message"], "no target `qa` in krishiv.yaml");
     }
 
     #[test]
