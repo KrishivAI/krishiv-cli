@@ -40,6 +40,9 @@ pub enum ProjectError {
         /// What is wrong, with the line where known.
         message: String,
     },
+    /// The command was given something it cannot use.
+    #[error("{0}")]
+    Usage(String),
     /// A resource address is not `kind/name`, or names a kind this version does not know.
     #[error("bad address `{address}`: {reason}")]
     Address {
@@ -82,7 +85,9 @@ impl ProjectError {
     #[must_use]
     pub fn exit_code(&self) -> ExitCode {
         match self {
-            Self::Invalid { .. } | Self::Address { .. } | Self::NoTarget(_) => ExitCode::Usage,
+            Self::Invalid { .. } | Self::Usage(_) | Self::Address { .. } | Self::NoTarget(_) => {
+                ExitCode::Usage
+            }
             Self::Stale { .. } => ExitCode::Conflict,
             Self::NotBuilt(_) | Self::Io { .. } => ExitCode::Failed,
         }

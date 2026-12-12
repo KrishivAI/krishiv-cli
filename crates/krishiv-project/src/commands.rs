@@ -1,12 +1,13 @@
 // SPDX-License-Identifier: Apache-2.0
 //! The commands `krishiv init`, `dev`, `plan`, `deploy` and `rollback`, with their clap arguments.
 //!
-//! Each `run_*` returns the process exit code. Draft: every command exits 1 with "not built yet".
+//! Each `run_*` returns the process exit code. Draft: every command but `init` exits 1 with "not built yet".
 
 use std::io::Write;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use crate::ProjectError;
+use crate::template::{TEMPLATES, Template};
 
 /// `krishiv init [TEMPLATE] [DIR]`. Runs on this machine.
 #[derive(Debug, clap::Args)]
@@ -14,7 +15,7 @@ pub struct InitArgs {
     /// The template: `jobs` (a SQL job on a schedule and its CI workflow) or `empty`.
     #[arg(default_value = "jobs")]
     pub template: String,
-    /// The folder to create; the current one when absent (it must then be empty).
+    /// The folder to create; the current one when absent. It must be empty, a `.git` folder aside.
     pub dir: Option<PathBuf>,
     /// The project's name; the folder's name when absent.
     #[arg(long)]
@@ -86,8 +87,54 @@ pub struct RollbackArgs {
 }
 
 /// Runs `krishiv init`; the process exit code.
-pub fn run_init(_args: &InitArgs) -> i32 {
-    report(Err(ProjectError::NotBuilt("init")), "init")
+pub fn run_init(args: &InitArgs) -> i32 {
+    report(init(args, &mut std::io::stdout().lock()), "init")
+}
+
+fn init(args: &InitArgs, out: &mut dyn Write) -> Result<(), ProjectError> {
+    let template = Template::find(&args.template).ok_or_else(|| {
+        let known: Vec<_> = TEMPLATES
+            .iter()
+            .map(|t| format!("{} ({})", t.name, t.about))
+            .collect();
+        ProjectError::Usage(format!(
+            "no template `{}`; there are: {}",
+            args.template,
+            known.join(", ")
+        ))
+    })?;
+    let dir = args.dir.clone().unwrap_or_else(|| PathBuf::from("."));
+    let name = match &args.name {
+        Some(name) => name.clone(),
+        None => folder_name(&dir)?,
+    };
+    let files = template.write(&name, &dir)?;
+    // The files are written; a closed stdout does not undo that.
+    let _ = writeln!(out, "Created the project `{name}` in {}:", dir.display());
+    for file in files {
+        let _ = writeln!(out, "  {file}");
+    }
+    let _ = writeln!(
+        out,
+        "Next: set your platform in krishiv.yaml, then run `krishiv plan`."
+    );
+    Ok(())
+}
+
+/// The last part of the folder's full path, so `.` has a name too.
+fn folder_name(dir: &Path) -> Result<String, ProjectError> {
+    let full = std::path::absolute(dir).map_err(|source| ProjectError::Io {
+        path: dir.display().to_string(),
+        source,
+    })?;
+    full.file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .ok_or_else(|| {
+            ProjectError::Usage(format!(
+                "`{}` has no name to call the project by; use `--name <NAME>`",
+                dir.display()
+            ))
+        })
 }
 
 /// Runs `krishiv dev`; the process exit code.

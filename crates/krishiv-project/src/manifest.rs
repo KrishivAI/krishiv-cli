@@ -26,7 +26,7 @@
 //!       rollup: { sql: sql/rollup.sql, after: load }
 //! ```
 //!
-//! The YAML reader is not chosen yet (the draft's open point 1); these types are what it produces.
+//! [`Project::parse`] reads the text, [`Project::open`] a project's folder.
 
 use std::collections::BTreeMap;
 

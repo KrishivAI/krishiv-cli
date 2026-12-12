@@ -1,0 +1,29 @@
+# Shows the plan on a pull request and deploys `main` to staging.
+# Needs the repository secrets KRISHIV_HOST and KRISHIV_TOKEN.
+name: krishiv
+on:
+  pull_request:
+  push:
+    branches: [main]
+permissions:
+  contents: read
+concurrency:
+  group: krishiv-${{ github.ref }}
+jobs:
+  staging:
+    runs-on: ubuntu-latest
+    env:
+      KRISHIV_HOST: ${{ secrets.KRISHIV_HOST }}
+      KRISHIV_TOKEN: ${{ secrets.KRISHIV_TOKEN }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - name: Install krishiv
+        run: |
+          curl -fsSL https://krishiv.ai/install.sh | sh
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+      - if: github.event_name == 'pull_request'
+        run: krishiv plan -t staging
+      - if: github.event_name == 'push'
+        run: krishiv deploy -t staging -y

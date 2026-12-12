@@ -13,12 +13,21 @@ publish = false
 
 [dependencies]
 clap = { workspace = true, optional = true }
+saphyr-parser.workspace = true
 thiserror.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
 
 [features]
 default = ["commands"]
 # The command library (`init`, `dev`, `plan`, `deploy`, `rollback` and their flags) for a binary built with clap.
 commands = ["dep:clap"]
+
+# The journey goes through the commands.
+[[test]]
+name = "journey"
+required-features = ["commands"]
 
 [lints]
 workspace = true
