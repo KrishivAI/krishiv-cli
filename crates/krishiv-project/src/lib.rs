@@ -5,11 +5,13 @@
 //! targets they deploy to. This crate holds the project model, the plan a target is changed by, the shapes of the
 //! platform's deployment API and the commands `krishiv init`, `dev`, `plan -t`, `deploy -t` and `rollback`.
 //!
-//! **Draft.** The types are the proposed shapes. `init` works; the other commands exit 1 with "not built yet"
+//! **Draft.** The types are the proposed shapes. `init` and `dev` (local data, SQL tasks) work; the other commands exit 1 with "not built yet"
 //! until each is filled in, and their journey tests in `tests/journey.rs` are ignored until then.
 
 pub mod address;
 pub mod api;
+#[cfg(feature = "commands")]
+mod dev;
 pub mod error;
 pub mod local;
 pub mod manifest;

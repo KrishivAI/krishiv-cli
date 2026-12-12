@@ -105,6 +105,29 @@ impl Job {
     }
 }
 
+/// Reads a `columns:` file: one `name: type` line per column, in the table's order.
+#[cfg(feature = "commands")]
+pub(crate) fn columns(file: &str, text: &str) -> Result<Vec<(String, String)>, ProjectError> {
+    let columns = || -> Read<Vec<(String, String)>> {
+        let root = crate::yaml::parse(text)?;
+        let line = root.line;
+        let Value::Map(entries) = root.value else {
+            return Err(Fault::new(
+                line,
+                "expected one `name: type` line per column",
+            ));
+        };
+        entries
+            .into_iter()
+            .map(|e| Ok((e.key.clone(), text_of(e.value, &e.key)?)))
+            .collect()
+    };
+    columns().map_err(|fault| ProjectError::Invalid {
+        path: format!("{file}:{}", fault.line),
+        message: fault.message,
+    })
+}
+
 /// True for a name a project, target, parameter or task may have: a lower-case letter, then lower-case
 /// letters, digits, `-` and `_`, 63 at most.
 pub(crate) fn is_name(text: &str) -> bool {

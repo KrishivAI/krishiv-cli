@@ -1,13 +1,16 @@
 // SPDX-License-Identifier: Apache-2.0
 //! The commands `krishiv init`, `dev`, `plan`, `deploy` and `rollback`, with their clap arguments.
 //!
-//! Each `run_*` returns the process exit code. Draft: every command but `init` exits 1 with "not built yet".
+//! Each `run_*` returns the process exit code. Draft: every command but `init` and `dev` exits 1 with "not built yet".
 
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
 use crate::ProjectError;
 use crate::template::{TEMPLATES, Template};
+
+/// How often `krishiv dev` looks for changed files.
+const WATCH_EVERY: std::time::Duration = std::time::Duration::from_millis(500);
 
 /// `krishiv init [TEMPLATE] [DIR]`. Runs on this machine.
 #[derive(Debug, clap::Args)]
@@ -116,7 +119,7 @@ fn init(args: &InitArgs, out: &mut dyn Write) -> Result<(), ProjectError> {
     }
     let _ = writeln!(
         out,
-        "Next: set your platform in krishiv.yaml, then run `krishiv plan`."
+        "Next: run `krishiv dev --once`; to deploy, set your platform in krishiv.yaml and run `krishiv plan`."
     );
     Ok(())
 }
@@ -137,9 +140,23 @@ fn folder_name(dir: &Path) -> Result<String, ProjectError> {
         })
 }
 
-/// Runs `krishiv dev`; the process exit code.
-pub fn run_dev(_args: &DevArgs, _engine: &mut dyn crate::local::LocalEngine) -> i32 {
-    report(Err(ProjectError::NotBuilt("dev")), "dev")
+/// Runs `krishiv dev` on the project in the folder `root`; the process exit code.
+///
+/// Without `--once` it runs again when a file changes and returns only on an error of the first run.
+pub fn run_dev(args: &DevArgs, root: &Path, engine: &mut dyn crate::local::LocalEngine) -> i32 {
+    let out = &mut std::io::stdout();
+    let selector = args.selector.as_deref();
+    let result = if args.from.is_some() {
+        Err(ProjectError::NotBuilt("dev --from"))
+    } else if args.once {
+        crate::dev::run(root, selector, engine, out)
+    } else {
+        crate::dev::watch(root, selector, engine, out, &mut || {
+            std::thread::sleep(WATCH_EVERY);
+            true
+        })
+    };
+    report(result, "dev")
 }
 
 /// Runs `krishiv plan`; the process exit code.

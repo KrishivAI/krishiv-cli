@@ -66,6 +66,9 @@ pub enum ProjectError {
         /// The version the server has.
         actual: String,
     },
+    /// What the command ran did not succeed.
+    #[error("{0}")]
+    Failed(String),
     /// The command is part of the draft and not built yet.
     #[error("`krishiv {0}` is not built yet")]
     NotBuilt(&'static str),
@@ -89,7 +92,7 @@ impl ProjectError {
                 ExitCode::Usage
             }
             Self::Stale { .. } => ExitCode::Conflict,
-            Self::NotBuilt(_) | Self::Io { .. } => ExitCode::Failed,
+            Self::Failed(_) | Self::NotBuilt(_) | Self::Io { .. } => ExitCode::Failed,
         }
     }
 }

@@ -7,7 +7,8 @@
 
 use std::path::Path;
 
-use krishiv_project::commands::{InitArgs, run_init};
+use krishiv_project::commands::{DevArgs, InitArgs, run_dev, run_init};
+use krishiv_project::local::{LocalData, LocalEngine, TaskOutput};
 use krishiv_project::manifest::{Project, Resource};
 
 fn init(template: &str, dir: &Path, name: Option<&str>) -> i32 {
@@ -108,10 +109,160 @@ fn a_named_file_that_is_missing_is_an_error() {
     );
 }
 
+/// An engine that records what it is asked and fails on SQL that contains `fail_on`.
+#[derive(Default)]
+struct FakeEngine {
+    data: Vec<LocalData>,
+    ran: Vec<String>,
+    fail_on: Option<&'static str>,
+}
+
+impl LocalEngine for FakeEngine {
+    fn prepare(&mut self, data: &LocalData) -> Result<(), String> {
+        self.data.push(data.clone());
+        Ok(())
+    }
+
+    fn run_sql(&mut self, sql: &str) -> Result<TaskOutput, String> {
+        self.ran.push(sql.to_owned());
+        match self.fail_on {
+            Some(text) if sql.contains(text) => Err("[TABLE_OR_VIEW_NOT_FOUND] no".to_owned()),
+            _ => Ok(TaskOutput { rows: 1 }),
+        }
+    }
+}
+
+fn dev(root: &Path, selector: Option<&str>, engine: &mut FakeEngine) -> i32 {
+    let args = DevArgs {
+        selector: selector.map(str::to_owned),
+        from: None,
+        once: true,
+    };
+    run_dev(&args, root, engine)
+}
+
+fn project() -> tempfile::TempDir {
+    let root = temp();
+    assert_eq!(init("jobs", root.path(), Some("p")), 0);
+    root
+}
+
+fn write(root: &Path, path: &str, text: &str) {
+    std::fs::write(root.join(path), text).unwrap_or_else(|e| unreachable!("{path}: {e}"));
+}
+
 #[test]
-#[ignore = "step 2 dev: needs the engine binary's LocalEngine"]
 fn step_2_dev_runs_the_job_on_local_data() {
-    // `krishiv dev --once` runs every task of job/daily_revenue in `after` order on data/; exit 0.
+    let root = project();
+    let mut engine = FakeEngine::default();
+    assert_eq!(dev(root.path(), None, &mut engine), 0);
+
+    let [data] = engine.data.as_slice() else {
+        unreachable!("one load: {:?}", engine.data)
+    };
+    assert_eq!(data.schemas, ["workspace.sales"]);
+    let [table] = data.tables.as_slice() else {
+        unreachable!("one table: {:?}", data.tables)
+    };
+    assert_eq!(table.name, "workspace.sales.raw_orders");
+    let columns: Vec<_> = table
+        .columns
+        .iter()
+        .flatten()
+        .map(|(name, kind)| format!("{name} {kind}"))
+        .collect();
+    assert_eq!(
+        columns,
+        [
+            "order_id bigint",
+            "customer string",
+            "order_date date",
+            "amount decimal(10,2)",
+            "status string"
+        ]
+    );
+    let csv = root
+        .path()
+        .join("data/workspace.sales.raw_orders/orders.csv");
+    assert_eq!(table.files, [csv]);
+
+    let order: Vec<_> = engine
+        .ran
+        .iter()
+        .map(|sql| sql.contains("TABLE workspace.sales.daily_revenue"))
+        .collect();
+    assert_eq!(order, [false, true], "load, then revenue");
+}
+
+#[test]
+fn step_2_dev_stops_a_job_at_its_failed_task_and_exits_1() {
+    let root = project();
+    let mut engine = FakeEngine {
+        fail_on: Some("raw_orders"),
+        ..FakeEngine::default()
+    };
+    assert_eq!(dev(root.path(), None, &mut engine), 1);
+    assert_eq!(engine.ran.len(), 1, "`revenue` waits for `load`");
+}
+
+#[test]
+fn step_2_dev_runs_only_the_selected_jobs() {
+    let root = project();
+    let mut engine = FakeEngine::default();
+    assert_eq!(dev(root.path(), Some("job/weekly_*"), &mut engine), 2);
+    assert!(engine.data.is_empty() && engine.ran.is_empty());
+    assert_eq!(dev(root.path(), Some("job/daily_*"), &mut engine), 0);
+    assert_eq!(engine.ran.len(), 2);
+}
+
+#[test]
+fn step_2_dev_refuses_what_it_cannot_run_before_the_first_task() {
+    let root = project();
+    let path = root.path();
+    let yaml =
+        std::fs::read_to_string(path.join("krishiv.yaml")).unwrap_or_else(|e| unreachable!("{e}"));
+    let mut engine = FakeEngine::default();
+
+    write(path, "sql/revenue.py", "");
+    write(
+        path,
+        "krishiv.yaml",
+        &yaml.replace("sql: sql/daily_revenue.sql", "python: sql/revenue.py"),
+    );
+    assert_eq!(dev(path, None, &mut engine), 2, "a Python task");
+
+    write(path, "krishiv.yaml", &yaml);
+    write(path, "schema/raw_orders.yaml", "- order_id\n");
+    assert_eq!(
+        dev(path, None, &mut engine),
+        2,
+        "columns that are not a map"
+    );
+    assert!(engine.data.is_empty() && engine.ran.is_empty());
+}
+
+#[test]
+fn step_2_dev_loads_tables_the_project_does_not_declare() {
+    let root = project();
+    let folder = root.path().join("data/workspace.crm.customers");
+    std::fs::create_dir(&folder).unwrap_or_else(|e| unreachable!("{e}"));
+    write(&folder, "c.csv", "id\n1\n");
+    write(&folder, ".hidden", "");
+    let mut engine = FakeEngine::default();
+    assert_eq!(dev(root.path(), None, &mut engine), 0);
+    let tables: Vec<_> = engine
+        .data
+        .iter()
+        .flat_map(|d| &d.tables)
+        .map(|t| (t.name.as_str(), t.columns.is_some(), t.files.len()))
+        .collect();
+    assert_eq!(
+        tables,
+        [
+            ("workspace.crm.customers", false, 1),
+            ("workspace.sales.raw_orders", true, 1)
+        ]
+    );
 }
 
 #[test]
