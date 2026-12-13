@@ -52,6 +52,12 @@ impl Answer {
         })
     }
 
+    /// The HTTP status.
+    #[must_use]
+    pub fn status(&self) -> u16 {
+        self.0.status
+    }
+
     /// Nothing for a 2xx answer, whatever its body.
     ///
     /// # Errors

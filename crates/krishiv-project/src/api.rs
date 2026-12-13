@@ -5,10 +5,10 @@
 //! |---|---|
 //! | `PUT /api/v1/w/{ws}/projects/{project}/bundles/{version}` | Uploads a bundle (a tar of `krishiv.yaml` and the files it names). Content-addressed, so a repeat is a no-op |
 //! | `POST /api/v1/w/{ws}/projects/{project}/targets/{target}/deployments:plan` | Makes a [`Plan`](crate::plan::Plan) of a bundle against what the target runs |
-//! | `POST /api/v1/w/{ws}/projects/{project}/targets/{target}/deployments` | Applies a plan; 409 when the target moved since (`deploy` exits 6) |
+//! | `POST /api/v1/w/{ws}/projects/{project}/targets/{target}/deployments` | Applies the stored plan `plan`; 409 when the target moved since, or when `base` or `version` are not the stored plan's, e.g. from an edited file (`deploy` exits 6) |
 //! | `GET /api/v1/w/{ws}/projects/{project}/targets/{target}/deployments` | The target's deployments, newest first |
 //! | `GET /api/v1/w/{ws}/projects/{project}/targets/{target}/deployments/{id}` | One deployment with each resource's state |
-//! | `POST /api/v1/w/{ws}/projects/{project}/targets/{target}:rollback` | Points the target at an earlier version (the previous one by default) |
+//! | `POST /api/v1/w/{ws}/projects/{project}/targets/{target}:rollback` | Points the target at an earlier version (the previous one by default); 409 when the target has a newer deployment than `base` (`rollback` exits 6) |
 //!
 //! A deploy takes the target's lock, switches the target to the new version in one transaction and then brings
 //! each resource to it; each resource reports its own state, so a failed resource shows as failed and the rest
@@ -43,8 +43,12 @@ pub struct PlanRequest {
 /// The body of `deployments`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DeployRequest {
-    /// The plan to apply, exactly as reviewed.
+    /// The id of the plan to apply, exactly as reviewed.
     pub plan: String,
+    /// The version the plan that was shown starts from; none for a first deploy.
+    pub base: Option<Version>,
+    /// The version the plan that was shown deploys.
+    pub version: Version,
 }
 
 /// The body of `:rollback`.
@@ -52,6 +56,9 @@ pub struct DeployRequest {
 pub struct RollbackRequest {
     /// The version to go back to; the one before the current when absent.
     pub to: Option<Version>,
+    /// The id of the target's newest deployment when the rollback was confirmed. The platform answers 409 when
+    /// there is a newer one by now, also one of the same version.
+    pub base: String,
 }
 
 /// A deployment as the platform reports it.

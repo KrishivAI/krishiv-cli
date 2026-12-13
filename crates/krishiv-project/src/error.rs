@@ -77,6 +77,9 @@ pub enum ProjectError {
         /// The platform's id of the deployment.
         id: String,
     },
+    /// The target is no longer at the version a saved plan was made at.
+    #[error("`{0}` has moved since the plan was made; make a new plan")]
+    Moved(String),
     /// The target has no such version to go back to.
     #[error("{0}")]
     NoVersion(String),
@@ -86,15 +89,31 @@ pub enum ProjectError {
     /// What the command ran did not succeed.
     #[error("{0}")]
     Failed(String),
-    /// The platform accepted a deployment, and how it ended could not be read.
+    /// The platform accepted a deployment, and how it ended is not known. Always exit 1: a code that says "not run"
+    /// or "denied" would be about the read, while the target may have changed.
     #[cfg(feature = "commands")]
     #[error(
-        "deployment {id} was accepted and may still be applying, but its state could not be read: {source}"
+        "the platform accepted the deployment{}, and how it ended is not known: {why}; look at {path}",
+        .id.as_ref().map(|id| format!(" {id}")).unwrap_or_default()
     )]
-    Unwatched {
-        /// The platform's id of the deployment.
-        id: String,
-        /// Why not.
+    Unknown {
+        /// The platform's id of the deployment, when it gave one.
+        id: Option<String>,
+        /// Where its state can be read.
+        path: String,
+        /// Why it is not known.
+        why: String,
+        /// The failed read, when there was one.
+        #[source]
+        source: Option<Box<krishiv_client::session::Error>>,
+    },
+    /// The request to deploy went out and no usable answer came back. Always exit 1, as [`Self::Unknown`].
+    #[cfg(feature = "commands")]
+    #[error("the deployment may have been accepted: {source}; look at {path}")]
+    Unanswered {
+        /// Where the target's deployments can be read.
+        path: String,
+        /// What went wrong.
         #[source]
         source: krishiv_client::session::Error,
     },
@@ -123,11 +142,6 @@ impl ProjectError {
         if let Self::Platform(e) = self {
             return e.to_json();
         }
-        if let Self::Unwatched { source, .. } = self {
-            let mut doc = source.to_json();
-            doc["error"]["message"] = self.to_string().into();
-            return doc;
-        }
         let code = match self.exit_code() {
             ExitCode::Usage => "usage",
             ExitCode::Conflict => "conflict",
@@ -135,14 +149,24 @@ impl ProjectError {
             ExitCode::NotRun => "not_run",
             _ => "failed",
         };
-        serde_json::json!({"error": {
+        let mut doc = serde_json::json!({"error": {
             "code": code,
             "class": null,
             "sqlstate": null,
             "message": self.to_string(),
             "hint": null,
             "request_id": null,
-        }})
+        }});
+        // The failed request is told apart from the command: its code says nothing about the deployment.
+        let (id, cause) = match self {
+            Self::Unknown { id, source, .. } => (id.as_deref(), source.as_deref()),
+            Self::Unanswered { source, .. } => (None, Some(source)),
+            _ => return doc,
+        };
+        doc["error"]["deployment"] = id.into();
+        doc["error"]["cause"] =
+            cause.map_or(serde_json::Value::Null, |e| e.to_json()["error"].take());
+        doc
     }
 
     /// The exit code for this error.
@@ -152,11 +176,13 @@ impl ProjectError {
             Self::Invalid { .. } | Self::Usage(_) | Self::Address { .. } | Self::NoTarget(_) => {
                 ExitCode::Usage
             }
-            Self::Superseded { .. } => ExitCode::Conflict,
+            Self::Superseded { .. } | Self::Moved(_) => ExitCode::Conflict,
             Self::NoVersion(_) => ExitCode::NotFound,
             Self::Declined => ExitCode::NotRun,
             #[cfg(feature = "commands")]
-            Self::Platform(e) | Self::Unwatched { source: e, .. } => ExitCode::of(e.exit_code()),
+            Self::Platform(e) => ExitCode::of(e.exit_code()),
+            #[cfg(feature = "commands")]
+            Self::Unknown { .. } | Self::Unanswered { .. } => ExitCode::Failed,
             Self::Failed(_) | Self::NotBuilt(_) | Self::Io { .. } => ExitCode::Failed,
         }
     }
@@ -200,22 +226,27 @@ mod tests {
 
     #[cfg(feature = "commands")]
     #[test]
-    fn a_deployment_lost_sight_of_keeps_the_reason_and_its_id() {
-        let answer = krishiv_client::session::Answer::new(403, Vec::new());
-        let lost = answer.ok().err().map(|source| ProjectError::Unwatched {
-            id: "d1".into(),
-            source,
-        });
-        assert_eq!(
-            lost.as_ref().map(ProjectError::exit_code),
-            Some(ExitCode::Auth)
-        );
-        let doc = lost.map(|e| e.to_json()).unwrap_or_default();
-        let message = doc["error"]["message"].as_str().unwrap_or("");
-        assert!(
-            message.starts_with("deployment d1 was accepted"),
-            "{message}"
-        );
+    fn an_accepted_deployment_is_never_reported_by_the_code_of_a_read() {
+        // Each of these alone would be exit 3, 4 and 5.
+        for (status, cause) in [(429, 3), (403, 4), (404, 5)] {
+            let answer = krishiv_client::session::Answer::new(status, Vec::new());
+            let source = answer.ok().err().map(Box::new);
+            assert_eq!(source.as_ref().map(|e| e.exit_code()), Some(cause));
+            let of_read = source.as_ref().map(|e| e.to_json()["error"]["code"].take());
+            let lost = ProjectError::Unknown {
+                id: Some("d1".into()),
+                path: "/deployments/d1".into(),
+                why: "it could not be read".into(),
+                source,
+            };
+            assert_eq!(lost.exit_code(), ExitCode::Failed, "{status}");
+            let error = lost.to_json()["error"].take();
+            assert_eq!(error["code"], "failed", "{status}");
+            assert_eq!(error["deployment"], "d1");
+            assert_eq!(Some(error["cause"]["code"].clone()), of_read);
+            let message = error["message"].as_str().unwrap_or("");
+            assert!(message.contains("accepted the deployment d1,"), "{message}");
+        }
     }
 
     #[test]

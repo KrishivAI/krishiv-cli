@@ -504,12 +504,19 @@ impl Fields {
         };
         let line = node.line;
         let file = text_of(node, key)?;
-        let inside = !file.contains(['\\', ':'])
-            && Path::new(&file)
-                .components()
-                .all(|c| matches!(c, Component::Normal(_)));
-        if inside {
-            Ok(Some(file))
+        let parts: Option<Vec<&str>> = Path::new(&file)
+            .components()
+            .map(|c| match c {
+                Component::Normal(part) => part.to_str(),
+                _ => None,
+            })
+            .collect();
+        // One spelling for each file: `sql//a.sql` would otherwise be a second entry of the bundle.
+        if let Some(parts) = parts
+            && !file.contains(['\\', ':'])
+            && !parts.is_empty()
+        {
+            Ok(Some(parts.join("/")))
         } else {
             Err(Fault::new(
                 line,
@@ -857,5 +864,18 @@ mod tests {
         assert!(fault("format: 2\nproject: p\n").contains("reads format 1"));
         assert!(fault("format: 1\n").contains("`project` is missing"));
         assert!(fault("format: 1\nproject: My Project\n").contains("not a project name"));
+    }
+
+    #[test]
+    fn a_file_has_one_spelling() {
+        for file in ["sql/a.sql", "sql//a.sql", "sql/./a.sql", "sql/a.sql/"] {
+            let text =
+                format!("format: 1\nproject: p\nresources:\n  table/t: {{ columns: {file} }}\n");
+            let files = Project::parse(&text).map(|p| {
+                let files = p.files().into_iter().map(|(_, f)| f.to_owned());
+                files.collect::<Vec<_>>()
+            });
+            assert_eq!(files.ok(), Some(vec!["sql/a.sql".to_owned()]), "{file}");
+        }
     }
 }

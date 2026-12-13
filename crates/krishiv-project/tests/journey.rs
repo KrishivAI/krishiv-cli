@@ -287,6 +287,15 @@ fn step_3_test_runs_the_project_checks() {}
 /// What the fake answers `deployments:plan` with, given the version the bundle was uploaded as.
 type Planner = dyn Fn(&str) -> (u16, Value);
 
+/// The status of a reply that never arrives.
+const CUT: u16 = 0;
+
+/// An error instead of an answer, with the exit code of a lost connection.
+fn lost() -> Error {
+    let answer = Answer::new(500, Vec::new());
+    answer.ok().err().unwrap_or_else(|| unreachable!())
+}
+
 /// A platform with the proposed routes that records every request.
 #[derive(Clone)]
 struct FakePlatform {
@@ -323,7 +332,13 @@ impl Platform for FakePlatform {
         };
         let line = format!("{method} {path}");
         self.seen.borrow_mut().push((line, body));
-        Ok(Answer::new(status, answer.to_string().into_bytes()))
+        if status == CUT {
+            return Err(lost());
+        }
+        // A text is sent as it is, so it is a body that is not JSON.
+        let body = answer.as_str().map(str::to_owned);
+        let body = body.unwrap_or_else(|| answer.to_string());
+        Ok(Answer::new(status, body.into_bytes()))
     }
 }
 
@@ -556,6 +571,7 @@ enum ApplyCli {
 struct Ran {
     code: i32,
     out: String,
+    err: String,
     asked: Vec<String>,
     waits: usize,
 }
@@ -565,7 +581,7 @@ fn apply(root: &Path, platform: &FakePlatform, line: &[&str], answer: Option<boo
     let cli = <ApplyCli as clap::Parser>::try_parse_from([&["krishiv"], line].concat())
         .unwrap_or_else(|e| unreachable!("{e}"));
     let mut ran = Ran::default();
-    let mut out = Vec::new();
+    let (mut out, mut err) = (Vec::new(), Vec::new());
     let mut ask = |question: &str| {
         ran.asked.push(question.to_owned());
         answer == Some(true)
@@ -575,12 +591,14 @@ fn apply(root: &Path, platform: &FakePlatform, line: &[&str], answer: Option<boo
         ask: answer.is_some().then_some(&mut ask),
         pause: &mut || ran.waits += 1,
         out: &mut out,
+        err: &mut err,
     };
     ran.code = match &cli {
         ApplyCli::Deploy(args) => run_deploy_on(args, root, &mut io),
         ApplyCli::Rollback(args) => run_rollback_on(args, root, &mut io),
     };
     ran.out = String::from_utf8_lossy(&out).into_owned();
+    ran.err = String::from_utf8_lossy(&err).into_owned();
     ran
 }
 
@@ -653,7 +671,7 @@ fn step_5_deploy_applies_the_reviewed_plan() {
         [
             (
                 format!("POST {TARGET}/deployments"),
-                json!({"plan": "plan_1"})
+                json!({"plan": "plan_1", "base": null, "version": v})
             ),
             read.clone(),
             read,
@@ -746,6 +764,41 @@ fn step_5_deploy_of_what_is_there_changes_nothing() {
     assert_eq!((ran.code, ran.asked.len()), (0, 0));
     assert!(ran.out.ends_with("\nNothing to change.\n"), "{}", ran.out);
     assert_eq!(sent(&platform), []);
+
+    // A saved plan says so only while the target is still where it was.
+    let file = root.path().join("p.json").display().to_string();
+    assert_eq!(plan(root.path(), &platform, &["--out", &file]).0, 0);
+    let v = platform.seen.borrow()[1].1["bundle"].clone();
+    let v = v.as_str().unwrap_or("");
+    let moved = version('e');
+    for (newest, code) in [
+        (Some(deployment("d1", "done", v, None)), 0),
+        (Some(deployment("d2", "done", &moved, Some(v))), 6),
+        (Some(deployment("d2", "partial", v, None)), 6),
+        (None, 6),
+    ] {
+        let items: Vec<Value> = newest.into_iter().collect();
+        reply(&platform, [(200, json!({"items": items}))]);
+        let ran = apply(
+            root.path(),
+            &platform,
+            &["deploy", "--plan", &file, "-y"],
+            None,
+        );
+        assert_eq!(ran.code, code, "{items:?}");
+        assert_eq!(
+            ran.err.contains("has moved since"),
+            code == 6,
+            "{}",
+            ran.err
+        );
+        assert_eq!(ran.out.is_empty(), code == 6, "{}", ran.out);
+    }
+    assert!(
+        sent(&platform)
+            .iter()
+            .all(|(line, _)| line.starts_with("GET "))
+    );
 }
 
 #[test]
@@ -759,22 +812,84 @@ fn step_5_deploy_says_how_it_ended() {
     let mut path = deployment("../x", "applying", &v, None);
     path["id"] = json!("../x");
     let replaced = deployment("d1", "superseded", &v, None);
-    for (answer, code, end) in [
-        (partial, 1, "\n  failed compute/etl-small: no capacity[2J\n"),
+    // Done as a whole with a resource that is not: the target is not at the version.
+    let mut not_quite = deployment("d1", "done", &v, None);
+    not_quite["resources"][0]["ok"] = json!(false);
+    let no_reason = "\n  failed compute/etl-small: no reason given\n";
+    let one_of_two = "deployment d1: 1 of 2 resources failed";
+    let accepted = "the platform accepted the deployment d1, and how it ended is not known: ";
+    let no_id = "the platform accepted the deployment, and how it ended is not known: ";
+    let plan_only = "to put back.\n";
+    for (answer, code, end, why) in [
         (
-            replaced,
-            6,
-            "\n  failed compute/etl-small: no reason given\n",
+            partial,
+            1,
+            "\n  failed compute/etl-small: no capacity[2J\n",
+            one_of_two,
         ),
-        (of_another, 1, "to put back.\n"),
-        (unknown, 1, "to put back.\n"),
-        (path, 1, "to put back.\n"),
+        (not_quite, 1, no_reason, one_of_two),
+        (replaced, 6, no_reason, "deployment d1 was replaced"),
+        (of_another, 1, plan_only, accepted),
+        (unknown, 1, plan_only, accepted),
+        (path, 1, plan_only, no_id),
+        (json!("<html>"), 1, plan_only, no_id),
+        (json!({}), 1, plan_only, no_id),
     ] {
         reply(&platform, [(202, answer.clone())]);
         let line = ["deploy", "--plan", &file, "-y"];
         let ran = apply(root.path(), &platform, &line, None);
         assert_eq!(ran.code, code, "{answer}");
         assert!(ran.out.ends_with(end), "{answer}: {}", ran.out);
+        assert!(ran.err.contains(why), "{answer}: {}", ran.err);
+    }
+
+    // The same for an answer to a later look, the deployment of someone else included.
+    let mut paused = deployment("d1", "done", &v, None);
+    paused["state"] = json!("paused");
+    for later in [paused, deployment("d2", "done", &v, None)] {
+        reply(
+            &platform,
+            [(202, deployment("d1", "applying", &v, None)), (200, later)],
+        );
+        let ran = apply(
+            root.path(),
+            &platform,
+            &["deploy", "--plan", &file, "-y"],
+            None,
+        );
+        assert_eq!(ran.code, 1);
+        assert!(ran.err.contains(accepted), "{}", ran.err);
+        assert!(
+            ran.err.contains(&format!("{TARGET}/deployments/d1")),
+            "{}",
+            ran.err
+        );
+    }
+}
+
+#[test]
+fn step_5_deploy_says_when_it_may_have_been_accepted() {
+    let (root, platform, file, _) = planned();
+    let line = ["deploy", "--plan", &file, "-y", "--json"];
+    let quota = json!({"error": {"code": "quota_exceeded", "message": "no"}});
+    for (status, answer, code, unclear) in [
+        (CUT, Value::Null, 1, true),
+        (504, Value::Null, 1, true),
+        // Refusals: nothing was accepted, and the exit code says why.
+        (422, Value::Null, 1, false),
+        (403, Value::Null, 4, false),
+        (429, Value::Null, 3, false),
+        (503, quota, 3, false),
+    ] {
+        reply(&platform, [(status, answer)]);
+        let ran = apply(root.path(), &platform, &line, None);
+        assert_eq!(ran.code, code, "{status}");
+        let error: Value = serde_json::from_str(&ran.err).unwrap_or_default();
+        let message = error["error"]["message"].as_str().unwrap_or("");
+        let says = message.starts_with("the deployment may have been accepted: ")
+            && message.ends_with(&format!("{TARGET}/deployments"));
+        assert_eq!(says, unclear, "{status}: {message}");
+        assert_eq!(error["error"]["cause"].is_object(), unclear, "{status}");
     }
 }
 
@@ -799,7 +914,23 @@ fn step_5_deploy_outlasts_a_platform_that_is_away_for_a_moment() {
     // Waiting does not bring back a right to read that was taken away.
     reply(&platform, [applying(), (403, Value::Null)]);
     let ran = apply(root.path(), &platform, &line, None);
-    assert_eq!((ran.code, ran.waits), (4, 1));
+    assert_eq!((ran.code, ran.waits), (1, 1));
+    assert!(
+        ran.err.contains("accepted the deployment d1,"),
+        "{}",
+        ran.err
+    );
+
+    // The platform accepted it, so "not run" (3) would be wrong however often the reads are refused.
+    reply(&platform, [applying()]);
+    reply(&platform, (0..10).map(|_| (429, Value::Null)));
+    let ran = apply(root.path(), &platform, &line, None);
+    assert_eq!((ran.code, ran.waits), (1, 10));
+    assert!(
+        ran.err.contains("accepted the deployment d1,"),
+        "{}",
+        ran.err
+    );
 }
 
 #[test]
@@ -841,7 +972,10 @@ fn step_7_rollback_points_staging_at_the_previous_version() {
         sent(&platform),
         [
             (format!("GET {TARGET}/deployments"), Value::Null),
-            (format!("POST {TARGET}:rollback"), json!({"to": a})),
+            (
+                format!("POST {TARGET}:rollback"),
+                json!({"to": a, "base": "d2"})
+            ),
             (format!("GET {TARGET}/deployments/d3"), Value::Null),
         ]
     );
@@ -870,7 +1004,15 @@ fn step_7_rollback_finds_the_version_named() {
     assert_eq!((ran.code, doc), (0, json!({"deployment": done})));
     let seen = sent(&platform);
     assert_eq!(seen[1].0, format!("GET {TARGET}/deployments?page_token=p2"));
-    assert_eq!(seen[2].1, json!({"to": old}));
+    assert_eq!(seen[2].1, json!({"to": old, "base": "d2"}));
+
+    // A platform that gives the same page again and again.
+    let mut round = pages();
+    round[1].1["next_page_token"] = json!("p2");
+    reply(&platform, round);
+    let ran = apply(root.path(), &platform, &short, None);
+    assert_eq!(ran.code, 1);
+    assert!(ran.err.contains("the list does not end"), "{}", ran.err);
 
     // Two versions that start alike.
     let mut twins = pages();
@@ -883,6 +1025,25 @@ fn step_7_rollback_finds_the_version_named() {
     let full = ["rollback", "-y", "--to", &version('d')];
     assert_eq!(apply(root.path(), &platform, &full, None).code, 5);
 
+    // Without the prefix and in upper case it is the same version.
+    for to in [
+        b[7..].to_uppercase(),
+        b.to_uppercase(),
+        b[7..19].to_uppercase(),
+    ] {
+        reply(&platform, [history()]);
+        let ran = apply(
+            root.path(),
+            &platform,
+            &["rollback", "-y", "--to", &to],
+            None,
+        );
+        assert_eq!(
+            ran.out, "`staging` is already at version bbbbbbbbbbbb.\n",
+            "{to}"
+        );
+    }
+
     // Already there.
     reply(&platform, [history()]);
     let same = ["rollback", "--to", &b];
@@ -890,7 +1051,7 @@ fn step_7_rollback_finds_the_version_named() {
     assert_eq!((ran.code, ran.asked.len()), (0, 0));
     assert_eq!(ran.out, "`staging` is already at version bbbbbbbbbbbb.\n");
 
-    for to in ["aaaa", "AAAAAAAAAAAA", "latest"] {
+    for to in ["aaaa", "sha256:sha256:aaaaaaaaaaaa", "latest"] {
         let ran = apply(
             root.path(),
             &platform,
@@ -900,6 +1061,18 @@ fn step_7_rollback_finds_the_version_named() {
         assert_eq!(ran.code, 2, "{to}");
     }
     assert!(platform.replies.borrow().is_empty());
+}
+
+#[test]
+fn step_7_rollback_of_a_target_that_moved_exits_6() {
+    let root = project();
+    let platform = FakePlatform::new(first_plan);
+    // Someone deployed between the question and the answer; the platform sees that `d2` is not the newest.
+    let moved = json!({"error": {"code": "conflict", "message": "staging moved"}});
+    reply(&platform, [history(), (409, moved)]);
+    let ran = apply(root.path(), &platform, &["rollback"], Some(true));
+    assert_eq!((ran.code, ran.waits), (6, 0), "{}", ran.err);
+    assert_eq!(sent(&platform)[1].1["base"], "d2");
 }
 
 #[test]

@@ -3,7 +3,7 @@
 
 use std::path::Path;
 
-use krishiv_client::session::{Answer, Body, Error};
+use krishiv_client::session::{Body, Error};
 use serde_json::{Value, json};
 
 use crate::api::{Deployment, DeploymentState, ResourceState};
@@ -17,6 +17,9 @@ use crate::{ExitCode, ProjectError, api};
 
 /// How many reads of a deployment's state may fail in a row before the command gives up watching it.
 const MISSED_READS: u32 = 10;
+
+/// How many pages of deployments a short `--to` is looked for in.
+const MAX_PAGES: usize = 1000;
 
 /// Deploys to the target: the plan in `--plan`, else one made now.
 pub(crate) fn deploy(
@@ -54,6 +57,17 @@ pub(crate) fn deploy(
     let shown = describe(&plan, target, None);
     // A deployment of the version already there would make it its own predecessor, and a rollback would go nowhere.
     if plan.is_empty() && plan.base.as_ref() == Some(&plan.version) {
+        // A saved plan is as old as its file: "nothing to change" holds only while the target is still there.
+        if args.plan.is_some() {
+            let base = api::target_path(&target.workspace, &project.name, name);
+            let (_, newest) = read_page(platform.as_mut(), &base, "")?;
+            let there = newest
+                .first()
+                .is_some_and(|d| d.version == plan.version && d.state == DeploymentState::Done);
+            if !there {
+                return Err(ProjectError::Moved(name.to_owned()));
+            }
+        }
         let result = json!({"plan": doc, "deployment": null});
         print(io, args.json, &result, &shown);
         return Ok(());
@@ -62,14 +76,16 @@ pub(crate) fn deploy(
     confirm(args.yes, args.json, &shown, &question, io)?;
 
     let base = api::target_path(&target.workspace, &project.name, name);
-    let sent = platform.send(
-        "POST",
-        &format!("{base}/deployments"),
-        Body::Json(&json!({"plan": plan.id})),
-    )?;
-    let (answer, deployment) = watch(&sent, platform.as_mut(), &base, io.pause)?;
+    let path = format!("{base}/deployments");
+    // The platform applies the plan it stored. With what was shown, it can tell when a saved file says otherwise.
+    let body = json!({
+        "plan": plan.id,
+        "base": plan.base.as_ref().map(Version::as_str),
+        "version": plan.version.as_str(),
+    });
+    let (answer, deployment) = apply(&path, &body, &plan.version, platform.as_mut(), &base, io)?;
     let result = json!({"plan": doc, "deployment": answer});
-    finish(&deployment, &plan.version, name, args.json, &result, io)
+    finish(&deployment, name, args.json, &result, io)
 }
 
 /// Points the target at an earlier version: `--to`, else the one before the current.
@@ -101,15 +117,13 @@ pub(crate) fn rollback(
     let question = format!("Roll `{name}` back to version {}?", to.short());
     confirm(args.yes, args.json, &shown, &question, io)?;
 
-    // The version is always sent: the one before the current may be another by now.
-    let sent = platform.send(
-        "POST",
-        &format!("{base}:rollback"),
-        Body::Json(&json!({"to": to.as_str()})),
-    )?;
-    let (answer, deployment) = watch(&sent, platform.as_mut(), &base, io.pause)?;
+    // The version is always sent: the one before the current may be another by now. So is the deployment that was
+    // shown as the current one: the platform answers 409 when there is a newer one, even of the same version.
+    let path = format!("{base}:rollback");
+    let body = json!({"to": to.as_str(), "base": current.id});
+    let (answer, deployment) = apply(&path, &body, &to, platform.as_mut(), &base, io)?;
     let result = json!({"deployment": answer});
-    finish(&deployment, &to, name, args.json, &result, io)
+    finish(&deployment, name, args.json, &result, io)
 }
 
 /// What `--to` names.
@@ -121,20 +135,37 @@ enum Wanted {
 
 impl Wanted {
     fn parse(given: &str) -> Result<Self, ProjectError> {
-        if let Some(version) = Version::parse(given) {
+        let lower = given.to_ascii_lowercase();
+        let hex = lower.strip_prefix("sha256:").unwrap_or(&lower);
+        let full = format!("sha256:{hex}");
+        if let Some(version) = Version::parse(&full) {
             return Ok(Self::Version(version));
         }
-        let hex = given.strip_prefix("sha256:").unwrap_or(given);
-        let digits = hex
-            .bytes()
-            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b));
-        if digits && (12..64).contains(&hex.len()) {
-            return Ok(Self::Short(format!("sha256:{hex}")));
+        if (12..64).contains(&hex.len()) && hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Ok(Self::Short(full));
         }
         Err(ProjectError::Usage(format!(
             "--to {given}: expected a version (`sha256:...`) or its first 12 digits"
         )))
     }
+}
+
+/// One page of the target's deployments, newest first, with the platform's document.
+fn read_page(
+    platform: &mut dyn Platform,
+    base: &str,
+    page: &str,
+) -> Result<(Value, Vec<Deployment>), ProjectError> {
+    let path = format!("{base}/deployments{page}");
+    let doc = platform.send("GET", &path, Body::Empty)?.json()?;
+    let items = list(&doc, "items")
+        .and_then(|items| items.iter().map(read_deployment).collect())
+        .map_err(unreadable_list)?;
+    Ok((doc, items))
+}
+
+fn unreadable_list(why: impl std::fmt::Display) -> ProjectError {
+    ProjectError::Failed(format!("the platform's deployments: {why}"))
 }
 
 /// The target's newest deployment and the version to go back to.
@@ -144,15 +175,12 @@ fn find_versions(
     target: &str,
     wanted: Option<Wanted>,
 ) -> Result<(Deployment, Version), ProjectError> {
-    let invalid = |why| ProjectError::Failed(format!("the platform's deployments: {why}"));
     let mut current = None;
     let mut found: Vec<Version> = Vec::new();
-    let mut page = String::new();
-    loop {
-        let path = format!("{base}/deployments{page}");
-        let doc = platform.send("GET", &path, Body::Empty)?.json()?;
-        for item in list(&doc, "items").map_err(invalid)? {
-            let deployment = read_deployment(item).map_err(invalid)?;
+    let mut pages = vec![String::new()];
+    while let Some(page) = pages.last() {
+        let (doc, deployments) = read_page(platform, base, page)?;
+        for deployment in deployments {
             if let Some(Wanted::Short(short)) = &wanted
                 && deployment.version.as_str().starts_with(short)
                 && !found.contains(&deployment.version)
@@ -165,9 +193,13 @@ fn find_versions(
         match doc.get("next_page_token") {
             Some(Value::String(next)) if matches!(wanted, Some(Wanted::Short(_))) => {
                 if !is_plain(next) {
-                    return Err(invalid(bad("next_page_token")));
+                    return Err(unreadable_list(bad("next_page_token")));
                 }
-                page = format!("?page_token={next}");
+                let next = format!("?page_token={next}");
+                if pages.contains(&next) || pages.len() == MAX_PAGES {
+                    return Err(unreadable_list("the list does not end"));
+                }
+                pages.push(next);
             }
             _ => break,
         }
@@ -206,7 +238,7 @@ fn can_confirm(yes: bool, io: &Console<'_>) -> Result<(), ProjectError> {
         return Ok(());
     }
     Err(ProjectError::Usage(
-        "there is no terminal to ask on; use `-y` to go ahead without asking".to_owned(),
+"nobody can answer here (no terminal, or CI or KRISHIV_NO_INPUT is set); use `-y` to go ahead without asking".to_owned(),
     ))
 }
 
@@ -243,39 +275,80 @@ fn confirm(
     Err(ProjectError::Declined)
 }
 
-/// Follows the deployment the platform accepted until it is no longer applying.
-fn watch(
-    sent: &Answer,
+/// Sends the request that makes a deployment of `wanted` and follows it until it is no longer applying. Once the
+/// platform may have accepted it, every failure says so.
+fn apply(
+    path: &str,
+    body: &Value,
+    wanted: &Version,
     platform: &mut dyn Platform,
     base: &str,
-    pause: &mut dyn FnMut(),
+    io: &mut Console<'_>,
 ) -> Result<(Value, Deployment), ProjectError> {
-    let invalid = |why| ProjectError::Failed(format!("the platform's deployment: {why}"));
-    let mut doc = sent.json()?;
-    let mut deployment = read_deployment(&doc).map_err(invalid)?;
-    let path = format!("{base}/deployments/{}", deployment.id);
+    let list_path = format!("{base}/deployments");
+    let unanswered = |source| ProjectError::Unanswered {
+        path: list_path.clone(),
+        source,
+    };
+    // A refusal has its own exit code, or is a 4xx. A lost connection, or a gateway's 502 or 504, does not say what
+    // the platform did.
+    let unclear = |e: &Error| ExitCode::of(e.exit_code()) == ExitCode::Failed;
+    let sent = match platform.send("POST", path, Body::Json(body)) {
+        Ok(sent) => sent,
+        Err(e) if unclear(&e) => return Err(unanswered(e)),
+        Err(e) => return Err(e.into()),
+    };
+    match sent.ok() {
+        Ok(()) => {}
+        Err(e) if sent.status() >= 500 && unclear(&e) => return Err(unanswered(e)),
+        Err(e) => return Err(e.into()),
+    }
+
+    let unknown = |id: Option<&str>, why: String, source: Option<Error>| ProjectError::Unknown {
+        id: id.map(str::to_owned),
+        path: id.map_or_else(|| list_path.clone(), |id| format!("{list_path}/{id}")),
+        why,
+        source: source.map(Box::new),
+    };
+    let mut doc = sent
+        .json()
+        .map_err(|e| unknown(None, e.to_string(), Some(e)))?;
+    let given = text(&doc, "id").ok().filter(|id| is_plain(id));
+    let given = given.as_deref();
+    let mut deployment = read_deployment(&doc).map_err(|why| unknown(given, why, None))?;
+    let id = deployment.id.clone();
+    let path = format!("{list_path}/{id}");
     let mut missed = 0;
     while deployment.state == DeploymentState::Applying {
-        pause();
+        (io.pause)();
         match platform
             .send("GET", &path, Body::Empty)
             .and_then(|a| a.json())
         {
             Ok(next) => {
                 missed = 0;
-                deployment = read_deployment(&next).map_err(invalid)?;
+                deployment = read_deployment(&next).map_err(|why| unknown(Some(&id), why, None))?;
+                if deployment.id != id {
+                    let why = format!("the platform answered with deployment {}", deployment.id);
+                    return Err(unknown(Some(&id), why, None));
+                }
                 doc = next;
             }
             Err(source) => {
                 missed += 1;
                 if missed == MISSED_READS || !may_pass(&source) {
-                    return Err(ProjectError::Unwatched {
-                        id: deployment.id,
-                        source,
-                    });
+                    return Err(unknown(Some(&id), source.to_string(), Some(source)));
                 }
             }
         }
+    }
+    if deployment.version != *wanted {
+        let why = format!(
+            "it is of version {}, not of {}",
+            deployment.version.short(),
+            wanted.short()
+        );
+        return Err(unknown(Some(&id), why, None));
     }
     Ok((doc, deployment))
 }
@@ -291,27 +364,18 @@ fn may_pass(e: &Error) -> bool {
 /// Prints how the deployment ended; an error unless every resource is at the version.
 fn finish(
     deployment: &Deployment,
-    wanted: &Version,
     target: &str,
     json: bool,
     result: &Value,
     io: &mut Console<'_>,
 ) -> Result<(), ProjectError> {
     let id = &deployment.id;
-    if deployment.version != *wanted {
-        return Err(ProjectError::Failed(format!(
-            "deployment {id} is of version {}, not of {}",
-            deployment.version.short(),
-            wanted.short()
-        )));
-    }
+    let version = deployment.version.short();
     let failed: Vec<&ResourceState> = deployment.resources.iter().filter(|r| !r.ok).collect();
     let mut shown = String::new();
-    if deployment.state == DeploymentState::Done {
-        shown = format!(
-            "`{target}` is at version {} (deployment {id}).\n",
-            wanted.short()
-        );
+    let done = deployment.state == DeploymentState::Done && failed.is_empty();
+    if done {
+        shown = format!("`{target}` is at version {version} (deployment {id}).\n");
     } else {
         for resource in &failed {
             let why = resource.error.as_deref().unwrap_or("no reason given");
@@ -320,18 +384,19 @@ fn finish(
     }
     print(io, json, result, &shown);
     match deployment.state {
-        DeploymentState::Done => Ok(()),
+        DeploymentState::Done if done => Ok(()),
         DeploymentState::Superseded => Err(ProjectError::Superseded {
             target: target.to_owned(),
             id: id.clone(),
         }),
-        // `watch` returns no deployment that is still applying.
-        DeploymentState::Partial | DeploymentState::Applying => Err(ProjectError::Failed(format!(
-            "deployment {id}: {} of {} resources failed; the others are at version {}",
-            failed.len(),
-            deployment.resources.len(),
-            wanted.short()
-        ))),
+        // `apply` returns no deployment that is still applying.
+        DeploymentState::Done | DeploymentState::Partial | DeploymentState::Applying => {
+            Err(ProjectError::Failed(format!(
+                "deployment {id}: {} of {} resources failed; the others are at version {version}",
+                failed.len(),
+                deployment.resources.len(),
+            )))
+        }
     }
 }
 

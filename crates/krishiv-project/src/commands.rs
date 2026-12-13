@@ -3,13 +3,14 @@
 //!
 //! Each `run_*` returns the process exit code.
 
+use std::ffi::OsString;
 use std::io::{IsTerminal, Write};
 use std::path::{Path, PathBuf};
 
-use krishiv_client::session::Session;
+use krishiv_client::session::{Error, Session, printable};
 
 use crate::ProjectError;
-use crate::remote::{Connect, Console};
+use crate::remote::{Connect, Console, Platform};
 use crate::template::{TEMPLATES, Template};
 
 /// How often `krishiv dev` looks for changed files.
@@ -172,8 +173,7 @@ pub fn run_dev(args: &DevArgs, root: &Path, engine: &mut dyn crate::local::Local
 /// Runs `krishiv plan` on the project in the folder `root`, as whoever is signed in to the target's platform;
 /// the process exit code.
 pub fn run_plan(args: &PlanArgs, root: &Path) -> i32 {
-    let connect: &mut Connect<'_> = &mut |platform| Ok(Box::new(Session::open(platform)?));
-    run_plan_on(args, root, connect, &mut std::io::stdout())
+    run_plan_on(args, root, &mut sign_in, &mut std::io::stdout())
 }
 
 /// As [`run_plan`], with the platform `connect` gives and the result on `out`.
@@ -183,11 +183,8 @@ pub fn run_plan_on(
     connect: &mut Connect<'_>,
     out: &mut dyn Write,
 ) -> i32 {
-    report_as(
-        args.json,
-        crate::remote::plan(args, root, connect, out),
-        "plan",
-    )
+    let result = crate::remote::plan(args, root, connect, out);
+    report_as(args.json, result, "plan", &mut std::io::stderr())
 }
 
 /// Runs `krishiv deploy` on the project in the folder `root`, as whoever is signed in to the target's platform;
@@ -198,7 +195,8 @@ pub fn run_deploy(args: &DeployArgs, root: &Path) -> i32 {
 
 /// As [`run_deploy`], with what `io` gives.
 pub fn run_deploy_on(args: &DeployArgs, root: &Path, io: &mut Console<'_>) -> i32 {
-    report_as(args.json, crate::deploy::deploy(args, root, io), "deploy")
+    let result = crate::deploy::deploy(args, root, io);
+    report_as(args.json, result, "deploy", io.err)
 }
 
 /// Runs `krishiv rollback` on the project in the folder `root`, as whoever is signed in to the target's platform;
@@ -209,23 +207,41 @@ pub fn run_rollback(args: &RollbackArgs, root: &Path) -> i32 {
 
 /// As [`run_rollback`], with what `io` gives.
 pub fn run_rollback_on(args: &RollbackArgs, root: &Path, io: &mut Console<'_>) -> i32 {
-    report_as(
-        args.json,
-        crate::deploy::rollback(args, root, io),
-        "rollback",
-    )
+    let result = crate::deploy::rollback(args, root, io);
+    report_as(args.json, result, "rollback", io.err)
 }
 
 /// Runs a command with the process's terminal and the stored sign-in.
 fn on_console(run: impl FnOnce(&mut Console<'_>) -> i32) -> i32 {
     // The question goes to stderr, so both ends have to be a terminal.
     let terminal = std::io::stdin().is_terminal() && std::io::stderr().is_terminal();
+    // A CI runner may well give its jobs a terminal, with nobody at it.
+    let may_ask = terminal && !input_is_off(|name| std::env::var_os(name));
     let mut ask = ask_on_terminal;
     run(&mut Console {
-        connect: &mut |platform| Ok(Box::new(Session::open(platform)?)),
-        ask: terminal.then_some(&mut ask),
+        connect: &mut sign_in,
+        ask: may_ask.then_some(&mut ask),
         pause: &mut || std::thread::sleep(LOOK_EVERY),
         out: &mut std::io::stdout(),
+        err: &mut std::io::stderr(),
+    })
+}
+
+/// The stored sign-in for the platform `krishiv.yaml` names; says on stderr which one that is.
+fn sign_in(platform: &str) -> Result<Box<dyn Platform>, Error> {
+    // A closed stderr is no reason to stop.
+    let _ = writeln!(
+        std::io::stderr().lock(),
+        "krishiv: using {} (from krishiv.yaml)",
+        printable(platform)
+    );
+    Ok(Box::new(Session::open(platform)?))
+}
+
+/// Whether `KRISHIV_NO_INPUT` or `CI` says that nobody can answer: set, and neither empty nor `false`.
+fn input_is_off(var: impl Fn(&str) -> Option<OsString>) -> bool {
+    ["KRISHIV_NO_INPUT", "CI"].into_iter().any(|name| {
+        var(name).is_some_and(|value| !value.is_empty() && !value.eq_ignore_ascii_case("false"))
     })
 }
 
@@ -240,23 +256,44 @@ fn ask_on_terminal(question: &str) -> bool {
         && matches!(answer.trim().to_lowercase().as_str(), "y" | "yes")
 }
 
-/// As [`report`], with the error as one JSON object when `json`.
-fn report_as(json: bool, result: Result<(), ProjectError>, command: &str) -> i32 {
-    if let (true, Err(e)) = (json, &result) {
-        // A closed stderr leaves only the exit code to report the failure.
-        let _ = writeln!(std::io::stderr().lock(), "{}", e.to_json());
-        return e.exit_code().code();
-    }
-    report(result, command)
+/// As [`report`], with the error on `err`, as one JSON object when `json`.
+fn report_as(
+    json: bool,
+    result: Result<(), ProjectError>,
+    command: &str,
+    err: &mut dyn Write,
+) -> i32 {
+    let Err(e) = result else { return 0 };
+    // A closed stderr leaves only the exit code to report the failure.
+    let _ = if json {
+        writeln!(err, "{}", e.to_json())
+    } else {
+        writeln!(err, "krishiv {command}: {e}")
+    };
+    e.exit_code().code()
 }
 
+/// The exit code; an error goes to stderr.
 fn report(result: Result<(), ProjectError>, command: &str) -> i32 {
-    match result {
-        Ok(()) => 0,
-        Err(e) => {
-            // A closed stderr leaves only the exit code to report the failure.
-            let _ = writeln!(std::io::stderr().lock(), "krishiv {command}: {e}");
-            e.exit_code().code()
+    report_as(false, result, command, &mut std::io::stderr())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::input_is_off;
+
+    #[test]
+    fn nobody_is_asked_in_ci() {
+        for (name, value, off) in [
+            ("CI", "true", true),
+            ("CI", "1", true),
+            ("KRISHIV_NO_INPUT", "1", true),
+            ("CI", "", false),
+            ("CI", "False", false),
+            ("TERM", "xterm", false),
+        ] {
+            let var = |asked: &str| (asked == name).then(|| value.into());
+            assert_eq!(input_is_off(var), off, "{name}={value}");
         }
     }
 }

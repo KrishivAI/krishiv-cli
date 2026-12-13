@@ -42,6 +42,8 @@ pub struct Console<'a> {
     pub pause: &'a mut dyn FnMut(),
     /// Where the result goes.
     pub out: &'a mut dyn Write,
+    /// Where an error goes.
+    pub err: &'a mut dyn Write,
 }
 
 /// Makes a plan for the target and prints it on `out`.
