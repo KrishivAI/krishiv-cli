@@ -150,7 +150,7 @@ fn local_data(root: &Path, project: &Project) -> Result<LocalData, ProjectError>
     let mut tables = BTreeMap::new();
     for (address, resource) in &project.resources {
         match resource {
-            Resource::Schema { .. } => schemas.push(fill(address, &params)?),
+            Resource::Schema => schemas.push(fill(address, &params)?),
             Resource::Table {
                 columns: Some(file),
                 ..
@@ -199,24 +199,12 @@ fn params(project: &Project) -> BTreeMap<&str, &str> {
 
 /// The address's name with every `${name}` replaced.
 fn fill(address: &Address, params: &BTreeMap<&str, &str>) -> Result<String, ProjectError> {
-    let mut filled = String::new();
-    let mut rest = address.name();
-    while let Some((before, (name, after))) = rest
-        .split_once("${")
-        .and_then(|(before, tail)| Some((before, tail.split_once('}')?)))
-    {
-        let value = params.get(name).ok_or_else(|| {
-            ProjectError::Usage(format!(
-                "{address}: parameter `{name}` has no value here; give it a `default`, or a value in the \
-                 default target"
-            ))
-        })?;
-        filled.push_str(before);
-        filled.push_str(value);
-        rest = after;
-    }
-    filled.push_str(rest);
-    Ok(filled)
+    crate::resolve::fill(address.name(), params).map_err(|name| {
+        ProjectError::Usage(format!(
+            "{address}: parameter `{name}` has no value here; give it a `default`, or a value in the \
+             default target"
+        ))
+    })
 }
 
 /// The files in each table's folder; hidden files and folders are left out.

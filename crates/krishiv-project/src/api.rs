@@ -4,17 +4,25 @@
 //! | Route | Does |
 //! |---|---|
 //! | `PUT /api/v1/w/{ws}/projects/{project}/bundles/{version}` | Uploads a bundle (a tar of `krishiv.yaml` and the files it names). Content-addressed, so a repeat is a no-op |
-//! | `POST /api/v1/w/{ws}/projects/{project}/targets/{target}/deployments:plan` | Makes a [`Plan`](crate::plan::Plan) of a bundle against what the target runs |
-//! | `POST /api/v1/w/{ws}/projects/{project}/targets/{target}/deployments` | Applies the stored plan `plan`; 409 when the target moved since, or when `base` or `version` are not the stored plan's, e.g. from an edited file (`deploy` exits 6) |
+//! | `POST /api/v1/w/{ws}/projects:suffix` | `{"suffix"}`: what the caller's own names end in, for a target with `isolate: per-user` |
+//! | `POST /api/v1/w/{ws}/projects/{project}/targets/{target}/deployments:plan` | Makes a [`Plan`](crate::plan::Plan) of a project's resources, or of going back to an earlier deployment, against what the target runs |
+//! | `POST /api/v1/w/{ws}/projects/{project}/targets/{target}/deployments` | Applies the stored plan `plan`; 409 when the target or an object moved since (`deploy` and `rollback` exit 6) |
 //! | `GET /api/v1/w/{ws}/projects/{project}/targets/{target}/deployments` | The target's deployments, newest first |
 //! | `GET /api/v1/w/{ws}/projects/{project}/targets/{target}/deployments/{id}` | One deployment with each resource's state |
-//! | `POST /api/v1/w/{ws}/projects/{project}/targets/{target}:rollback` | Points the target at an earlier version (the previous one by default); 409 when the target has a newer deployment than `base` (`rollback` exits 6) |
 //!
-//! A deploy takes the target's lock, switches the target to the new version in one transaction and then brings
-//! each resource to it; each resource reports its own state, so a failed resource shows as failed and the rest
-//! stand. Every run records the version it started on.
+//! The platform reads no `krishiv.yaml`: the plan request carries the resolved resources. A rollback is a plan like
+//! any other, so it is shown, checked and deployed the same way.
+//!
+//! A refusal lists what it is about in the error's `details`: `problems` (`{address, field, message}`),
+//! `deployments` (`{id, version, by}`, what a rollback can go back to) or `objects` (`{address}`).
+
+#[cfg(feature = "commands")]
+use serde_json::{Value, json};
 
 use crate::plan::Version;
+
+/// The error class of a plan request whose bundle the platform no longer has: upload it again.
+pub const BUNDLE_GONE: &str = "KRISHIV_PROJECT_BUNDLE_GONE";
 
 /// The path prefix of one target.
 #[must_use]
@@ -31,13 +39,73 @@ pub fn bundle_path(workspace: &str, project: &str, version: &Version) -> String 
     )
 }
 
+/// The path that answers the caller's own suffix.
+#[must_use]
+pub fn suffix_path(workspace: &str) -> String {
+    format!("/api/v1/w/{workspace}/projects:suffix")
+}
+
 /// The body of `deployments:plan`.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct PlanRequest {
-    /// An uploaded bundle.
-    pub bundle: Version,
-    /// Parameter values given on the command line (`--param k=v`); they win over the target's.
-    pub params: Vec<(String, String)>,
+#[cfg(feature = "commands")]
+#[derive(Debug, Clone, PartialEq)]
+pub enum PlanRequest {
+    /// A plan of the project as it is in the folder.
+    Project {
+        /// An uploaded bundle.
+        bundle: Version,
+        /// Every parameter with the value the resources were resolved with.
+        params: std::collections::BTreeMap<String, String>,
+        /// The resolved resources, each `{"address", "spec"}`.
+        resources: Vec<Value>,
+        /// The identity the jobs run as; the deployer when absent.
+        run_as: Option<String>,
+        /// How names are kept apart.
+        isolate: crate::manifest::Isolation,
+    },
+    /// A plan of going back to an earlier deployment.
+    Rollback {
+        /// A deployment's id, or a version; the newest one that ended well and differs when absent.
+        to: Option<String>,
+        /// Another identity for the jobs than that deployment's.
+        run_as: Option<String>,
+    },
+}
+
+#[cfg(feature = "commands")]
+impl PlanRequest {
+    /// The JSON that is sent. What is absent is left out.
+    #[must_use]
+    pub fn to_json(&self) -> Value {
+        let mut doc = json!({});
+        match self {
+            Self::Project {
+                bundle,
+                params,
+                resources,
+                run_as,
+                isolate,
+            } => {
+                doc["bundle"] = bundle.as_str().into();
+                doc["params"] = json!(params);
+                doc["resources"] = json!(resources);
+                if let Some(run_as) = run_as {
+                    doc["run_as"] = json!(run_as);
+                }
+                if *isolate == crate::manifest::Isolation::PerUser {
+                    doc["isolate"] = "per-user".into();
+                }
+            }
+            Self::Rollback { to, run_as } => {
+                doc["rollback"] = json!({});
+                for (key, value) in [("to", to), ("run_as", run_as)] {
+                    if let Some(value) = value {
+                        doc["rollback"][key] = json!(value);
+                    }
+                }
+            }
+        }
+        doc
+    }
 }
 
 /// The body of `deployments`.
@@ -45,20 +113,15 @@ pub struct PlanRequest {
 pub struct DeployRequest {
     /// The id of the plan to apply, exactly as reviewed.
     pub plan: String,
-    /// The version the plan that was shown starts from; none for a first deploy.
-    pub base: Option<Version>,
-    /// The version the plan that was shown deploys.
-    pub version: Version,
 }
 
-/// The body of `:rollback`.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct RollbackRequest {
-    /// The version to go back to; the one before the current when absent.
-    pub to: Option<Version>,
-    /// The id of the target's newest deployment when the rollback was confirmed. The platform answers 409 when
-    /// there is a newer one by now, also one of the same version.
-    pub base: String,
+#[cfg(feature = "commands")]
+impl DeployRequest {
+    /// The JSON that is sent.
+    #[must_use]
+    pub fn to_json(&self) -> Value {
+        json!({"plan": self.plan})
+    }
 }
 
 /// A deployment as the platform reports it.
@@ -87,7 +150,9 @@ pub enum DeploymentState {
     Done,
     /// At least one resource failed; the others are at the version.
     Partial,
-    /// Replaced by a later deployment or a rollback.
+    /// Someone stopped it. What was applied stays; the other resources were not run.
+    Cancelled,
+    /// It ended, and a later deployment or a rollback replaced it.
     Superseded,
 }
 
@@ -99,6 +164,7 @@ impl DeploymentState {
             "applying" => Some(Self::Applying),
             "done" => Some(Self::Done),
             "partial" => Some(Self::Partial),
+            "cancelled" => Some(Self::Cancelled),
             "superseded" => Some(Self::Superseded),
             _ => None,
         }
@@ -112,10 +178,37 @@ pub struct ResourceState {
     pub address: String,
     /// The platform's id of the object; kept across updates.
     pub object_id: Option<String>,
-    /// Whether it reached the version.
-    pub ok: bool,
-    /// The error when it did not.
+    /// How far it is.
+    pub state: ResourceProgress,
+    /// Why it failed or was not run.
     pub error: Option<String>,
+}
+
+/// How far one resource of a deployment is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ResourceProgress {
+    /// Waiting for its turn, or being changed.
+    Pending,
+    /// At the version.
+    Done,
+    /// Its change failed.
+    Failed,
+    /// Never started: the deployment was cancelled, or something it needs failed.
+    NotRun,
+}
+
+impl ResourceProgress {
+    /// Reads the word the platform uses.
+    #[must_use]
+    pub fn parse(word: &str) -> Option<Self> {
+        match word {
+            "pending" => Some(Self::Pending),
+            "done" => Some(Self::Done),
+            "failed" => Some(Self::Failed),
+            "not_run" => Some(Self::NotRun),
+            _ => None,
+        }
+    }
 }
 
 #[cfg(test)]

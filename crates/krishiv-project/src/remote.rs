@@ -6,12 +6,16 @@ use std::io::Write;
 use std::path::Path;
 
 use krishiv_client::session::{Answer, Body, Error, Session, printable};
-use serde_json::{Value, json};
+use serde_json::Value;
 
+use crate::api::PlanRequest;
 use crate::commands::PlanArgs;
-use crate::manifest::{Project, Target};
-use crate::plan::{Action, Change, Drift, Plan, Version};
-use crate::{ProjectError, api, bundle};
+use crate::manifest::{Isolation, Project, Target};
+use crate::plan::{Action, Change, Drift, IdentityChange, Plan, Version};
+use crate::{ProjectError, api, bundle, resolve};
+
+/// How often one plan may upload its bundle: the platform makes room by removing bundles that no plan uses.
+const UPLOADS: usize = 3;
 
 /// A target's platform, as whoever is signed in there.
 pub trait Platform {
@@ -72,8 +76,8 @@ pub(crate) fn plan(
     Ok(())
 }
 
-/// Uploads the project's bundle and has the platform plan it: the connection, the platform's answer and the plan
-/// in it.
+/// Uploads the project's bundle and has the platform plan its resources: the connection, the platform's answer
+/// and the plan in it.
 pub(crate) fn make_plan(
     root: &Path,
     project: &Project,
@@ -82,28 +86,96 @@ pub(crate) fn make_plan(
     params: &[String],
     connect: &mut Connect<'_>,
 ) -> Result<(Box<dyn Platform>, Value, Plan), ProjectError> {
-    let params = overrides(project, target, params)?;
+    let params = values(project, target, params)?;
     let bundle = bundle::pack(root, project)?;
+    let resolved =
+        |suffix: Option<&str>| resolve::resolve(project, target, &params, suffix, &bundle.files);
 
-    let mut platform = connect(&target.platform)?;
-    let path = api::bundle_path(&target.workspace, &project.name, &bundle.version);
-    platform
-        .send("PUT", &path, Body::Bytes("application/x-tar", &bundle.tar))?
-        .ok()?;
-    let path = api::target_path(&target.workspace, &project.name, name) + "/deployments:plan";
-    let request = json!({"bundle": bundle.version.as_str(), "params": params});
-    let answer = platform.send("POST", &path, Body::Json(&request))?.json()?;
-    let plan = read_plan(&answer)
-        .map_err(|why| ProjectError::Failed(format!("the platform's plan: {why}")))?;
-    if plan.target != name || plan.version != bundle.version {
+    let (mut platform, resources) = match target.isolate {
+        // What is wrong in the project is said before anything is sent.
+        Isolation::None => {
+            let resources = resolved(None)?;
+            (connect(&target.platform)?, resources)
+        }
+        Isolation::PerUser => {
+            let mut platform = connect(&target.platform)?;
+            let suffix = own_suffix(platform.as_mut(), &target.workspace)?;
+            (platform, resolved(Some(&suffix))?)
+        }
+    };
+    let owned = |(name, value): (&&str, &&str)| ((*name).to_owned(), (*value).to_owned());
+    let request = PlanRequest::Project {
+        bundle: bundle.version.clone(),
+        params: params.iter().map(owned).collect(),
+        resources,
+        run_as: target.run_as.clone(),
+        isolate: target.isolate,
+    };
+    let upload = api::bundle_path(&target.workspace, &project.name, &bundle.version);
+    let target_path = api::target_path(&target.workspace, &project.name, name);
+    let mut uploads = 0;
+    let (answer, plan) = loop {
+        uploads += 1;
+        platform
+            .send(
+                "PUT",
+                &upload,
+                Body::Bytes("application/x-tar", &bundle.tar),
+            )?
+            .ok()?;
+        match request_plan(platform.as_mut(), &target_path, name, &request) {
+            Err(ProjectError::Platform(e))
+                if uploads < UPLOADS && e.class() == Some(api::BUNDLE_GONE) => {}
+            result => break result?,
+        }
+    };
+    if plan.version != bundle.version {
         return Err(ProjectError::Failed(format!(
-            "the platform's plan is of {} for `{}`, not of {} for `{name}`",
+            "the platform's plan is of version {}, not of {}",
             plan.version.short(),
-            plan.target,
             bundle.version.short()
         )));
     }
     Ok((platform, answer, plan))
+}
+
+/// Asks for a plan for the target `name`: the platform's answer and the plan in it.
+pub(crate) fn request_plan(
+    platform: &mut dyn Platform,
+    target_path: &str,
+    name: &str,
+    request: &PlanRequest,
+) -> Result<(Value, Plan), ProjectError> {
+    let path = format!("{target_path}/deployments:plan");
+    let answer = platform
+        .send("POST", &path, Body::Json(&request.to_json()))?
+        .json()?;
+    let plan = read_plan(&answer)
+        .map_err(|why| ProjectError::Failed(format!("the platform's plan: {why}")))?;
+    if plan.target != name {
+        return Err(ProjectError::Failed(format!(
+            "the platform's plan is for `{}`, not for `{name}`",
+            plan.target
+        )));
+    }
+    Ok((answer, plan))
+}
+
+/// What the caller's own names end in, as the platform made it.
+fn own_suffix(platform: &mut dyn Platform, workspace: &str) -> Result<String, ProjectError> {
+    let path = api::suffix_path(workspace);
+    let answer = platform.send("POST", &path, Body::Empty)?.json()?;
+    text(&answer, "suffix")
+        .ok()
+        // It becomes part of every name. Without `_` it is always what follows the last one.
+        .filter(|suffix| {
+            suffix.len() <= 16
+                && suffix.starts_with(|c: char| c.is_ascii_lowercase())
+                && suffix
+                    .bytes()
+                    .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit())
+        })
+        .ok_or_else(|| ProjectError::Failed(format!("the platform's suffix: {}", bad("suffix"))))
 }
 
 /// The target `-t` names, else the default one.
@@ -119,10 +191,10 @@ pub(crate) fn find_target<'a>(
     })
 }
 
-/// The `--param` values by name, once every parameter is known to have a value.
-fn overrides<'a>(
-    project: &Project,
-    target: &Target,
+/// Every parameter's value: from `--param`, else the target's, else the default.
+fn values<'a>(
+    project: &'a Project,
+    target: &'a Target,
     given: &'a [String],
 ) -> Result<BTreeMap<&'a str, &'a str>, ProjectError> {
     let mut values = BTreeMap::new();
@@ -142,17 +214,19 @@ fn overrides<'a>(
             return Err(usage(format!("`{name}` is given twice")));
         }
     }
-    let unset = project.params.iter().find(|(name, param)| {
-        param.default.is_none()
-            && !target.params.contains_key(*name)
-            && !values.contains_key(name.as_str())
-    });
-    match unset {
-        Some((name, _)) => Err(ProjectError::Usage(format!(
-            "parameter `{name}` has no value; use `--param {name}=<VALUE>`, or set it in the target"
-        ))),
-        None => Ok(values),
+    for (name, param) in &project.params {
+        if values.contains_key(name.as_str()) {
+            continue;
+        }
+        let value = target.params.get(name).or(param.default.as_ref());
+        let value = value.ok_or_else(|| {
+            ProjectError::Usage(format!(
+                "parameter `{name}` has no value; use `--param {name}=<VALUE>`, or set it in the target"
+            ))
+        })?;
+        values.insert(name, value);
     }
+    Ok(values)
 }
 
 /// Reads the platform's plan. An action or a kind this version does not know is an error: printing the rest
@@ -170,20 +244,32 @@ pub(crate) fn read_plan(doc: &Value) -> Result<Plan, String> {
             address: address(item)?,
             action: Action::parse(&text(item, "action")?).ok_or_else(|| bad("action"))?,
             fields,
+            note: optional(item, "note")?,
         })
     });
     let drift = list(doc, "drift")?.iter().map(|item| {
-        let reason = match item.get("reason") {
-            None | Some(Value::Null) => None,
-            Some(_) => Some(text(item, "reason")?),
-        };
         Ok(Drift {
             address: address(item)?,
-            field: text(item, "field")?,
-            reason,
+            field: optional(item, "field")?,
+            kept: flag(item, "kept")?.unwrap_or(false),
+            reason: optional(item, "reason")?,
         })
     });
-    Ok(Plan {
+    let identities = list(doc, "identities")?.iter().map(|item| {
+        Ok(IdentityChange {
+            address: address(item)?,
+            from: text(item, "from")?,
+            to: text(item, "to")?,
+        })
+    });
+    // Plain addresses, not objects.
+    let kept = list(doc, "kept")?.iter().map(|item| {
+        let text = item.as_str().ok_or_else(|| bad("kept"))?;
+        printable(text)
+            .parse()
+            .map_err(|e: ProjectError| e.to_string())
+    });
+    let plan = Plan {
         id: text(doc, "id")?,
         target: text(doc, "target")?,
         // Absent is not null: the platform has to say that a deploy is the first.
@@ -191,10 +277,38 @@ pub(crate) fn read_plan(doc: &Value) -> Result<Plan, String> {
             Some(Value::Null) => None,
             _ => Some(version(doc, "base")?),
         },
+        base_deployment: optional(doc, "base_deployment")?,
         version: version(doc, "version")?,
+        rollback_to: optional(doc, "rollback_to")?,
         changes: changes.collect::<Result<_, String>>()?,
         drift: drift.collect::<Result<_, String>>()?,
-    })
+        identities: identities.collect::<Result<_, String>>()?,
+        kept: kept.collect::<Result<_, String>>()?,
+        unchanged: flag(doc, "unchanged")?.ok_or_else(|| bad("unchanged"))?,
+    };
+    if plan.base.is_some() != plan.base_deployment.is_some() {
+        return Err(bad("base_deployment"));
+    }
+    // Such a plan is never sent, so a change in it would be dropped without a word.
+    if plan.unchanged && !(plan.is_empty() && plan.base.is_some()) {
+        return Err(bad("unchanged"));
+    }
+    Ok(plan)
+}
+
+/// The text under `key`; `None` when it is absent or null.
+pub(crate) fn optional(doc: &Value, key: &str) -> Result<Option<String>, String> {
+    match doc.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(_) => text(doc, key).map(Some),
+    }
+}
+
+fn flag(doc: &Value, key: &str) -> Result<Option<bool>, String> {
+    match doc.get(key) {
+        None => Ok(None),
+        Some(value) => value.as_bool().map(Some).ok_or_else(|| bad(key)),
+    }
 }
 
 pub(crate) fn bad(key: &str) -> String {
@@ -230,8 +344,12 @@ pub(crate) fn describe(plan: &Plan, target: &Target, file: Option<&str>) -> Stri
         None => format!("first deploy, version {}", plan.version.short()),
         Some(base) => format!("version {} -> {}", base.short(), plan.version.short()),
     };
+    let (what, back) = match &plan.rollback_to {
+        None => ("Plan for", String::new()),
+        Some(id) => ("Rollback of", format!(", as in deployment {id}")),
+    };
     let mut lines = vec![format!(
-        "Plan for `{}` (workspace `{}` on {}): {versions}",
+        "{what} `{}` (workspace `{}` on {}): {versions}{back}",
         plan.target, target.workspace, target.platform,
     )];
     for change in &plan.changes {
@@ -246,18 +364,46 @@ pub(crate) fn describe(plan: &Plan, target: &Target, file: Option<&str>) -> Stri
             Action::Delete => "- delete",
             Action::Keep => continue,
         };
-        lines.push(format!("  {action} {}{fields}", change.address));
+        let note = change.note.as_ref().map(|note| format!(" ({note})"));
+        lines.push(format!(
+            "  {action} {}{fields}{}",
+            change.address,
+            note.unwrap_or_default()
+        ));
     }
     for drift in &plan.drift {
         let reason = drift.reason.as_deref().unwrap_or("no reason recorded");
+        let address = &drift.address;
+        lines.push(match (&drift.field, drift.kept) {
+            (Some(field), false) => {
+                format!(
+                    "  ! put back {address}: {field} was changed outside the project ({reason})"
+                )
+            }
+            (Some(field), true) => {
+                format!("  ! leave {address}: {field} was changed outside the project ({reason})")
+            }
+            (None, _) => format!("  ! {address} was removed outside the project ({reason})"),
+        });
+    }
+    for job in &plan.identities {
         lines.push(format!(
-            "  ! put back {}: {} was changed outside the project ({reason})",
-            drift.address, drift.field
+            "  > {} will run as {}, not as {}",
+            job.address, job.to, job.from
+        ));
+    }
+    for address in &plan.kept {
+        lines.push(format!(
+            "  = keep {address}: not in that version; it stays, as a rollback deletes no data"
         ));
     }
     let count = |action| plan.changes.iter().filter(|c| c.action == action).count();
-    if plan.is_empty() {
+    if plan.unchanged {
         lines.push("Nothing to change.".to_owned());
+    } else if plan.is_empty() {
+        lines.push(
+            "No resource changes. A deploy records the version and who deployed it.".to_owned(),
+        );
     } else {
         lines.push(format!(
             "{} to create, {} to update, {} to delete, {} unchanged, {} to put back.",
@@ -265,7 +411,10 @@ pub(crate) fn describe(plan: &Plan, target: &Target, file: Option<&str>) -> Stri
             count(Action::Update),
             count(Action::Delete),
             count(Action::Keep),
-            plan.drift.len()
+            plan.drift
+                .iter()
+                .filter(|d| d.field.is_some() && !d.kept)
+                .count()
         ));
     }
     if let Some(file) = file {

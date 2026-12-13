@@ -52,22 +52,34 @@ pub struct Plan {
     pub id: String,
     /// The target's name.
     pub target: String,
-    /// The version deployed when the plan was made; `None` for a first deploy. A deploy refuses (exit 6) when
-    /// the target has moved since.
+    /// The version deployed when the plan was made; `None` for a first deploy.
     pub base: Option<Version>,
+    /// The id of the deployment of `base`. A deploy refuses (exit 6) when the target has another one by then.
+    pub base_deployment: Option<String>,
     /// The version the plan deploys.
     pub version: Version,
+    /// The deployment a rollback goes back to; `None` for any other plan.
+    pub rollback_to: Option<String>,
     /// One entry per resource, in apply order.
     pub changes: Vec<Change>,
-    /// Fields changed outside the project since the last deploy; the deploy puts them back.
+    /// What was changed outside the project since the last deploy.
     pub drift: Vec<Drift>,
+    /// The jobs that will run as someone else.
+    pub identities: Vec<IdentityChange>,
+    /// What a rollback leaves in place although the earlier version did not declare it.
+    pub kept: Vec<Address>,
+    /// The platform's word that a deploy would change nothing and record nothing new: no drift, no other deployer,
+    /// and the last deployment ended well. Such a plan is not sent.
+    pub unchanged: bool,
 }
 
 impl Plan {
-    /// True when the deploy would change nothing.
+    /// True when no object would change and nothing was changed outside the project.
     #[must_use]
     pub fn is_empty(&self) -> bool {
-        self.drift.is_empty() && self.changes.iter().all(|c| c.action == Action::Keep)
+        self.drift.is_empty()
+            && self.identities.is_empty()
+            && self.changes.iter().all(|c| c.action == Action::Keep)
     }
 }
 
@@ -80,6 +92,8 @@ pub struct Change {
     pub action: Action,
     /// The fields that change, as `field.path`; empty for create and delete.
     pub fields: Vec<String>,
+    /// What else to know before saying yes, e.g. that a table is created empty.
+    pub note: Option<String>,
 }
 
 /// What a deploy does to one resource.
@@ -109,13 +123,26 @@ impl Action {
     }
 }
 
-/// A field changed outside the project.
+/// A job whose identity changes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IdentityChange {
+    /// The job.
+    pub address: Address,
+    /// Who it runs as now.
+    pub from: String,
+    /// Who it will run as.
+    pub to: String,
+}
+
+/// Something changed outside the project.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Drift {
     /// The resource.
     pub address: Address,
-    /// The field.
-    pub field: String,
+    /// The field; `None` when the object itself is gone.
+    pub field: Option<String>,
+    /// True when the deploy leaves it as it is, such as a column the project does not declare.
+    pub kept: bool,
     /// Who changed it and why, as recorded by the platform.
     pub reason: Option<String>,
 }

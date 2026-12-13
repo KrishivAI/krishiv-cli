@@ -69,8 +69,10 @@ pub enum ProjectError {
     /// The named target is not in `krishiv.yaml`.
     #[error("no target `{0}` in krishiv.yaml")]
     NoTarget(String),
-    /// Another deployment or a rollback replaced this one before it was done.
-    #[error("deployment {id} was replaced by a later change to `{target}` before it was done")]
+    /// Not every resource reached the version, and another deployment or a rollback has replaced this one.
+    #[error(
+        "deployment {id} did not finish everything and was replaced by a later change to `{target}`"
+    )]
     Superseded {
         /// The target.
         target: String,
@@ -136,6 +138,48 @@ pub enum ProjectError {
 }
 
 impl ProjectError {
+    /// What the platform lists beside its message, one line each: problems of a plan, deployments a rollback can
+    /// go back to, or objects that stop a removal.
+    #[cfg(feature = "commands")]
+    pub(crate) fn details(&self) -> Vec<String> {
+        use serde_json::Value;
+
+        let Self::Platform(e) = self else {
+            return Vec::new();
+        };
+        let items = |key: &str| {
+            let list = e.details().and_then(|d| d.get(key)?.as_array());
+            list.into_iter().flatten()
+        };
+        let text = |item: &Value, key: &str| {
+            let text = item.get(key).and_then(Value::as_str);
+            text.map(krishiv_client::session::printable)
+        };
+        let words = |parts: Vec<Option<String>>| {
+            let parts: Vec<_> = parts.into_iter().flatten().collect();
+            (!parts.is_empty()).then(|| parts.join("  "))
+        };
+        let problems = items("problems").filter_map(|p| {
+            let place: Vec<_> = ["address", "field"]
+                .into_iter()
+                .filter_map(|key| text(p, key))
+                .collect();
+            let message = text(p, "message")?;
+            Some(if place.is_empty() {
+                message
+            } else {
+                format!("{}: {message}", place.join(" "))
+            })
+        });
+        let deployments = items("deployments").filter_map(|d| {
+            let version = text(d, "version").and_then(|v| crate::plan::Version::parse(&v));
+            let version = version.map(|v| format!("version {}", v.short()));
+            words(vec![text(d, "id"), version, text(d, "by")])
+        });
+        let objects = items("objects").filter_map(|o| text(o, "address"));
+        problems.chain(deployments).chain(objects).collect()
+    }
+
     /// The `--json` form, the same object for every `krishiv` command.
     #[cfg(feature = "commands")]
     pub(crate) fn to_json(&self) -> serde_json::Value {

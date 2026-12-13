@@ -23,6 +23,10 @@ pub mod plan;
 mod read;
 #[cfg(feature = "commands")]
 pub mod remote;
+#[cfg(feature = "commands")]
+mod resolve;
+#[cfg(feature = "commands")]
+mod sql;
 pub mod template;
 mod yaml;
 

@@ -6,12 +6,15 @@ use std::path::Path;
 use krishiv_client::session::{Body, Error};
 use serde_json::{Value, json};
 
-use crate::api::{Deployment, DeploymentState, ResourceState};
+use crate::api::{
+    DeployRequest, Deployment, DeploymentState, PlanRequest, ResourceProgress, ResourceState,
+};
 use crate::commands::{DeployArgs, RollbackArgs};
 use crate::manifest::Project;
-use crate::plan::Version;
+use crate::plan::{Plan, Version};
 use crate::remote::{
-    Console, Platform, bad, describe, find_target, list, make_plan, read_plan, text, version,
+    Console, Platform, bad, describe, find_target, list, make_plan, optional, read_plan,
+    request_plan, text, version,
 };
 use crate::{ExitCode, ProjectError, api};
 
@@ -54,41 +57,28 @@ pub(crate) fn deploy(
         make_plan(root, &project, name, target, &args.params, io.connect)?
     };
 
-    let shown = describe(&plan, target, None);
-    // A deployment of the version already there would make it its own predecessor, and a rollback would go nowhere.
-    if plan.is_empty() && plan.base.as_ref() == Some(&plan.version) {
+    let base = api::target_path(&target.workspace, &project.name, name);
+    if plan.unchanged && args.plan.is_some() {
         // A saved plan is as old as its file: "nothing to change" holds only while the target is still there.
-        if args.plan.is_some() {
-            let base = api::target_path(&target.workspace, &project.name, name);
-            let (_, newest) = read_page(platform.as_mut(), &base, "")?;
-            let there = newest
-                .first()
-                .is_some_and(|d| d.version == plan.version && d.state == DeploymentState::Done);
-            if !there {
-                return Err(ProjectError::Moved(name.to_owned()));
-            }
+        let (_, newest) = read_page(platform.as_mut(), &base, "")?;
+        let there = newest.first().is_some_and(|d| {
+            Some(&d.id) == plan.base_deployment.as_ref() && d.state == DeploymentState::Done
+        });
+        if !there {
+            return Err(ProjectError::Moved(name.to_owned()));
         }
-        let result = json!({"plan": doc, "deployment": null});
-        print(io, args.json, &result, &shown);
-        return Ok(());
     }
     let question = format!("Deploy version {} to `{name}`?", plan.version.short());
-    confirm(args.yes, args.json, &shown, &question, io)?;
-
-    let base = api::target_path(&target.workspace, &project.name, name);
-    let path = format!("{base}/deployments");
-    // The platform applies the plan it stored. With what was shown, it can tell when a saved file says otherwise.
-    let body = json!({
-        "plan": plan.id,
-        "base": plan.base.as_ref().map(Version::as_str),
-        "version": plan.version.as_str(),
-    });
-    let (answer, deployment) = apply(&path, &body, &plan.version, platform.as_mut(), &base, io)?;
-    let result = json!({"plan": doc, "deployment": answer});
-    finish(&deployment, name, args.json, &result, io)
+    let shown = Shown {
+        doc: &doc,
+        plan: &plan,
+        text: describe(&plan, target, None),
+        question,
+    };
+    carry_out(&shown, args.yes, args.json, platform.as_mut(), &base, io)
 }
 
-/// Points the target at an earlier version: `--to`, else the one before the current.
+/// Brings the target back to an earlier deployment: `--to`, else the one the platform picks.
 pub(crate) fn rollback(
     args: &RollbackArgs,
     root: &Path,
@@ -101,36 +91,86 @@ pub(crate) fn rollback(
     let base = api::target_path(&target.workspace, &project.name, name);
     let mut platform = (io.connect)(&target.platform)?;
 
-    let (current, to) = find_versions(platform.as_mut(), &base, name, wanted)?;
-    if current.version == to && current.state == DeploymentState::Done {
-        let shown = format!("`{name}` is already at version {}.\n", to.short());
-        print(io, args.json, &json!({"deployment": null}), &shown);
+    let wanted = match wanted {
+        Some(Wanted::Short(short)) => Some(Wanted::Version(find_version(
+            platform.as_mut(),
+            &base,
+            name,
+            &short,
+        )?)),
+        other => other,
+    };
+    let request = PlanRequest::Rollback {
+        to: wanted.as_ref().map(|wanted| wanted.as_str().to_owned()),
+        run_as: args.run_as.clone(),
+    };
+    let (doc, plan) = request_plan(platform.as_mut(), &base, name, &request)?;
+    let back_to = plan.rollback_to.as_deref();
+    let asked_for = match &wanted {
+        None => back_to.is_some(),
+        Some(Wanted::Version(version)) => back_to.is_some() && plan.version == *version,
+        Some(Wanted::Id(id) | Wanted::Short(id)) => back_to == Some(id),
+    };
+    if !asked_for {
+        return Err(ProjectError::Failed(format!(
+            "the platform's plan goes to {} of version {}, which is not what was asked for",
+            back_to.map_or_else(
+                || "no deployment".to_owned(),
+                |id| format!("deployment {id}")
+            ),
+            plan.version.short()
+        )));
+    }
+    let question = format!("Roll `{name}` back to version {}?", plan.version.short());
+    let shown = Shown {
+        doc: &doc,
+        plan: &plan,
+        text: describe(&plan, target, None),
+        question,
+    };
+    carry_out(&shown, args.yes, args.json, platform.as_mut(), &base, io)
+}
+
+/// A plan as it is put to the person.
+struct Shown<'a> {
+    /// The platform's document.
+    doc: &'a Value,
+    plan: &'a Plan,
+    text: String,
+    question: String,
+}
+
+/// Shows the plan, asks, has the platform deploy it and waits until it is done.
+fn carry_out(
+    shown: &Shown<'_>,
+    yes: bool,
+    json: bool,
+    platform: &mut dyn Platform,
+    base: &str,
+    io: &mut Console<'_>,
+) -> Result<(), ProjectError> {
+    let plan = shown.plan;
+    if plan.unchanged {
+        let result = json!({"plan": shown.doc, "deployment": null});
+        print(io, json, &result, &shown.text);
         return Ok(());
     }
-    let shown = format!(
-        "Rollback of `{name}` (workspace `{}` on {}): version {} -> {}\n",
-        target.workspace,
-        target.platform,
-        current.version.short(),
-        to.short()
-    );
-    let question = format!("Roll `{name}` back to version {}?", to.short());
-    confirm(args.yes, args.json, &shown, &question, io)?;
-
-    // The version is always sent: the one before the current may be another by now. So is the deployment that was
-    // shown as the current one: the platform answers 409 when there is a newer one, even of the same version.
-    let path = format!("{base}:rollback");
-    let body = json!({"to": to.as_str(), "base": current.id});
-    let (answer, deployment) = apply(&path, &body, &to, platform.as_mut(), &base, io)?;
-    let result = json!({"deployment": answer});
-    finish(&deployment, name, args.json, &result, io)
+    confirm(yes, json, &shown.text, &shown.question, io)?;
+    let request = DeployRequest {
+        plan: plan.id.clone(),
+    };
+    let (answer, deployment) = apply(&request, &plan.version, platform, base, io)?;
+    let result = json!({"plan": shown.doc, "deployment": answer});
+    finish(&deployment, &plan.target, json, &result, io)
 }
 
 /// What `--to` names.
 enum Wanted {
     Version(Version),
-    /// The first digits of one, as `krishiv` prints it.
+    /// The first digits of a version, as `krishiv` prints it.
     Short(String),
+    /// A deployment.
+    Id(String),
 }
 
 impl Wanted {
@@ -144,10 +184,27 @@ impl Wanted {
         if (12..64).contains(&hex.len()) && hex.bytes().all(|b| b.is_ascii_hexdigit()) {
             return Ok(Self::Short(full));
         }
+        if is_plain(given) {
+            return Ok(Self::Id(given.to_owned()));
+        }
         Err(ProjectError::Usage(format!(
-            "--to {given}: expected a version (`sha256:...`) or its first 12 digits"
+            "--to {given}: expected a deployment's id, a version (`sha256:...`) or its first 12 digits"
         )))
     }
+
+    fn as_str(&self) -> &str {
+        match self {
+            Self::Version(version) => version.as_str(),
+            Self::Short(text) | Self::Id(text) => text,
+        }
+    }
+}
+
+/// A deployment as the list shows it.
+struct Listed {
+    id: String,
+    version: Version,
+    state: DeploymentState,
 }
 
 /// One page of the target's deployments, newest first, with the platform's document.
@@ -155,81 +212,68 @@ fn read_page(
     platform: &mut dyn Platform,
     base: &str,
     page: &str,
-) -> Result<(Value, Vec<Deployment>), ProjectError> {
+) -> Result<(Value, Vec<Listed>), ProjectError> {
     let path = format!("{base}/deployments{page}");
     let doc = platform.send("GET", &path, Body::Empty)?.json()?;
+    let read = |item| {
+        Ok(Listed {
+            id: text(item, "id")?,
+            version: version(item, "version")?,
+            state: state(item)?,
+        })
+    };
     let items = list(&doc, "items")
-        .and_then(|items| items.iter().map(read_deployment).collect())
+        .and_then(|items| items.iter().map(read).collect())
         .map_err(unreadable_list)?;
     Ok((doc, items))
+}
+
+fn state(doc: &Value) -> Result<DeploymentState, String> {
+    DeploymentState::parse(&text(doc, "state")?).ok_or_else(|| bad("state"))
 }
 
 fn unreadable_list(why: impl std::fmt::Display) -> ProjectError {
     ProjectError::Failed(format!("the platform's deployments: {why}"))
 }
 
-/// The target's newest deployment and the version to go back to.
-fn find_versions(
+/// The only version of the target that starts with `short`.
+fn find_version(
     platform: &mut dyn Platform,
     base: &str,
     target: &str,
-    wanted: Option<Wanted>,
-) -> Result<(Deployment, Version), ProjectError> {
-    let mut current = None;
+    short: &str,
+) -> Result<Version, ProjectError> {
     let mut found: Vec<Version> = Vec::new();
     let mut pages = vec![String::new()];
     while let Some(page) = pages.last() {
         let (doc, deployments) = read_page(platform, base, page)?;
-        for deployment in deployments {
-            if let Some(Wanted::Short(short)) = &wanted
-                && deployment.version.as_str().starts_with(short)
-                && !found.contains(&deployment.version)
-            {
-                found.push(deployment.version.clone());
+        for Listed { version, .. } in deployments {
+            if version.as_str().starts_with(short) && !found.contains(&version) {
+                found.push(version);
             }
-            current.get_or_insert(deployment);
         }
-        // Only a short version needs the older pages: it has to be the only one that starts so.
-        match doc.get("next_page_token") {
-            Some(Value::String(next)) if matches!(wanted, Some(Wanted::Short(_))) => {
-                if !is_plain(next) {
-                    return Err(unreadable_list(bad("next_page_token")));
-                }
-                let next = format!("?page_token={next}");
-                if pages.contains(&next) || pages.len() == MAX_PAGES {
-                    return Err(unreadable_list("the list does not end"));
-                }
-                pages.push(next);
-            }
-            _ => break,
+        let Some(Value::String(next)) = doc.get("next_page_token") else {
+            break;
+        };
+        if !is_plain(next) {
+            return Err(unreadable_list(bad("next_page_token")));
         }
+        let next = format!("?page_token={next}");
+        if pages.contains(&next) || pages.len() == MAX_PAGES {
+            return Err(unreadable_list("the list does not end"));
+        }
+        pages.push(next);
     }
-    let none = |why: String| ProjectError::NoVersion(why);
-    let current = current.ok_or_else(|| none(format!("`{target}` has no deployment")))?;
-    let to = match wanted {
-        Some(Wanted::Version(version)) => version,
-        Some(Wanted::Short(short)) => match found.as_slice() {
-            [only] => only.clone(),
-            [] => {
-                return Err(none(format!(
-                    "no version of `{target}` starts with {short}"
-                )));
-            }
-            _ => {
-                return Err(ProjectError::Usage(format!(
-                    "{} versions of `{target}` start with {short}; give more digits",
-                    found.len()
-                )));
-            }
-        },
-        None => current.previous.clone().ok_or_else(|| {
-            none(format!(
-                "`{target}` has no version before {}",
-                current.version.short()
-            ))
-        })?,
-    };
-    Ok((current, to))
+    match found.as_slice() {
+        [only] => Ok(only.clone()),
+        [] => Err(ProjectError::NoVersion(format!(
+            "no version of `{target}` starts with {short}"
+        ))),
+        _ => Err(ProjectError::Usage(format!(
+            "{} versions of `{target}` start with {short}; give more digits",
+            found.len()
+        ))),
+    }
 }
 
 /// Refuses a command that would have to ask and cannot, before anything is sent.
@@ -237,9 +281,9 @@ fn can_confirm(yes: bool, io: &Console<'_>) -> Result<(), ProjectError> {
     if yes || io.ask.is_some() {
         return Ok(());
     }
-    Err(ProjectError::Usage(
-"nobody can answer here (no terminal, or CI or KRISHIV_NO_INPUT is set); use `-y` to go ahead without asking".to_owned(),
-    ))
+    let why = "nobody can answer here (no terminal, or CI or KRISHIV_NO_INPUT is set); use `-y` to go ahead \
+               without asking";
+    Err(ProjectError::Usage(why.to_owned()))
 }
 
 /// Shows what would change and asks, unless `yes`. With `json` stdout is kept for the one object, so the question
@@ -275,11 +319,10 @@ fn confirm(
     Err(ProjectError::Declined)
 }
 
-/// Sends the request that makes a deployment of `wanted` and follows it until it is no longer applying. Once the
+/// Asks for a deployment, which has to be of `wanted`, and follows it until it is no longer applying. Once the
 /// platform may have accepted it, every failure says so.
 fn apply(
-    path: &str,
-    body: &Value,
+    request: &DeployRequest,
     wanted: &Version,
     platform: &mut dyn Platform,
     base: &str,
@@ -293,7 +336,7 @@ fn apply(
     // A refusal has its own exit code, or is a 4xx. A lost connection, or a gateway's 502 or 504, does not say what
     // the platform did.
     let unclear = |e: &Error| ExitCode::of(e.exit_code()) == ExitCode::Failed;
-    let sent = match platform.send("POST", path, Body::Json(body)) {
+    let sent = match platform.send("POST", &list_path, Body::Json(&request.to_json())) {
         Ok(sent) => sent,
         Err(e) if unclear(&e) => return Err(unanswered(e)),
         Err(e) => return Err(e.into()),
@@ -371,30 +414,52 @@ fn finish(
 ) -> Result<(), ProjectError> {
     let id = &deployment.id;
     let version = deployment.version.short();
-    let failed: Vec<&ResourceState> = deployment.resources.iter().filter(|r| !r.ok).collect();
+    let count = |state| {
+        let in_state = deployment.resources.iter().filter(|r| r.state == state);
+        in_state.count()
+    };
+    let total = deployment.resources.len();
+    let all_there = count(ResourceProgress::Done) == total;
+    let done = match deployment.state {
+        DeploymentState::Done | DeploymentState::Superseded => all_there,
+        _ => false,
+    };
     let mut shown = String::new();
-    let done = deployment.state == DeploymentState::Done && failed.is_empty();
-    if done {
+    if !done {
+        for resource in &deployment.resources {
+            let why = resource.error.as_deref().unwrap_or("no reason given");
+            let what = match resource.state {
+                ResourceProgress::Done => continue,
+                ResourceProgress::Failed => "failed",
+                ResourceProgress::NotRun | ResourceProgress::Pending => "not run",
+            };
+            shown += &format!("  {what} {}: {why}\n", resource.address);
+        }
+    } else if deployment.state == DeploymentState::Done {
         shown = format!("`{target}` is at version {version} (deployment {id}).\n");
     } else {
-        for resource in &failed {
-            let why = resource.error.as_deref().unwrap_or("no reason given");
-            shown += &format!("  failed {}: {why}\n", resource.address);
-        }
+        shown = format!(
+            "Deployment {id} brought `{target}` to version {version}; a later one has replaced it.\n"
+        );
     }
     print(io, json, result, &shown);
+    let failed = count(ResourceProgress::Failed);
+    let not_run = total - failed - count(ResourceProgress::Done);
     match deployment.state {
-        DeploymentState::Done if done => Ok(()),
+        _ if done => Ok(()),
         DeploymentState::Superseded => Err(ProjectError::Superseded {
             target: target.to_owned(),
             id: id.clone(),
         }),
         // `apply` returns no deployment that is still applying.
+        DeploymentState::Cancelled => Err(ProjectError::Failed(format!(
+            "deployment {id} was cancelled: {failed} of {total} resources failed, {not_run} were not run; the \
+             others are at version {version}"
+        ))),
         DeploymentState::Done | DeploymentState::Partial | DeploymentState::Applying => {
             Err(ProjectError::Failed(format!(
-                "deployment {id}: {} of {} resources failed; the others are at version {version}",
-                failed.len(),
-                deployment.resources.len(),
+                "deployment {id}: {failed} of {total} resources failed, {not_run} were not run; the others are \
+                 at version {version}"
             )))
         }
     }
@@ -419,18 +484,11 @@ fn is_plain(text: &str) -> bool {
 
 /// Reads a deployment. A state this version does not know is an error: the command could not say how it ended.
 fn read_deployment(doc: &Value) -> Result<Deployment, String> {
-    let optional = |item: &Value, key: &str| match item.get(key) {
-        None | Some(Value::Null) => Ok(None),
-        Some(_) => text(item, key).map(Some),
-    };
     let resources = list(doc, "resources")?.iter().map(|item| {
         Ok(ResourceState {
             address: text(item, "address")?,
             object_id: optional(item, "object_id")?,
-            ok: item
-                .get("ok")
-                .and_then(Value::as_bool)
-                .ok_or_else(|| bad("ok"))?,
+            state: ResourceProgress::parse(&text(item, "state")?).ok_or_else(|| bad("state"))?,
             error: optional(item, "error")?,
         })
     });
@@ -445,7 +503,7 @@ fn read_deployment(doc: &Value) -> Result<Deployment, String> {
             Some(Value::Null) => None,
             _ => Some(version(doc, "previous")?),
         },
-        state: DeploymentState::parse(&text(doc, "state")?).ok_or_else(|| bad("state"))?,
+        state: state(doc)?,
         by: text(doc, "by")?,
         resources: resources.collect::<Result<_, String>>()?,
     })

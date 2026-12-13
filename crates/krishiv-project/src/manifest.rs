@@ -101,7 +101,7 @@ impl ParamKind {
 }
 
 /// Where a project deploys to.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct Target {
     /// The platform's URL; the profile signed in to it is used.
     pub platform: String,
@@ -115,6 +115,8 @@ pub struct Target {
     pub run_as: Option<String>,
     /// Overrides by `address.field.path`: explicit, never a deep merge.
     pub patch: BTreeMap<String, String>,
+    /// The resources `patch` names, as this target has them.
+    pub patched: BTreeMap<Address, Resource>,
     /// Parameter values for this target.
     pub params: BTreeMap<String, String>,
 }
@@ -132,11 +134,8 @@ pub enum Isolation {
 /// A declared resource.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Resource {
-    /// `schema/...`.
-    Schema {
-        /// `owner:`, a principal such as `group:data-eng`.
-        owner: Option<String>,
-    },
+    /// `schema/...`: a name only.
+    Schema,
     /// `table/...`.
     Table {
         /// Never dropped by a deploy, whatever the plan says.
@@ -214,6 +213,7 @@ mod tests {
             isolate: Isolation::None,
             run_as: None,
             patch: BTreeMap::new(),
+            patched: BTreeMap::new(),
             params: BTreeMap::new(),
         }
     }

@@ -4,7 +4,7 @@
 use serde_json::Value;
 
 use crate::api::{ApiError, PlatformError, clean, client_for, json_ok};
-use crate::http::{BaseUrl, Client, Response};
+use crate::http::{BaseUrl, Client, HttpError, Response};
 use crate::token_store::{StoreEnv, StoredToken};
 
 /// A failure to reach the platform, to sign in to it, or the error it answered with.
@@ -19,10 +19,37 @@ impl Error {
         self.0.exit_code()
     }
 
-    /// The `--json` form: `{"error": {"code", "class", "sqlstate", "message", "hint", "request_id"}}`.
+    /// The `--json` form: `{"error": {"code", "class", "sqlstate", "message", "hint", "request_id"}}`, and `details`
+    /// when the platform sent some.
     #[must_use]
     pub fn to_json(&self) -> Value {
         self.0.to_json()
+    }
+
+    /// The platform's error class, e.g. `KRISHIV_AUTHORIZATION_PENDING`, when it answered with one.
+    #[must_use]
+    pub fn class(&self) -> Option<&str> {
+        self.api()?.class.as_deref()
+    }
+
+    /// What the platform says beside the message, as it sent it: pass each text through [`printable`] before
+    /// it goes to a terminal.
+    #[must_use]
+    pub fn details(&self) -> Option<&Value> {
+        self.api()?.details.as_ref()
+    }
+
+    /// A connection to `host` that broke; what a test's platform gives.
+    #[must_use]
+    pub fn broken(host: &str, source: std::io::Error) -> Self {
+        Self(HttpError::Io(host.to_owned(), source).into())
+    }
+
+    fn api(&self) -> Option<&ApiError> {
+        match &self.0 {
+            PlatformError::Api(e) => Some(e),
+            _ => None,
+        }
     }
 }
 

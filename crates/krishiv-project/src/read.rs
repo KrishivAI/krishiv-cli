@@ -18,7 +18,8 @@ type Read<T> = Result<T, Fault>;
 
 /// Parts of the format that later versions add.
 const LATER_TOP: [&str; 4] = ["include", "moved", "released", "grants"];
-const LATER_JOB: [&str; 3] = ["overlap", "on_failure", "on_success"];
+const LATER_RESOURCE: [&str; 2] = ["owner", "grants"];
+const LATER_JOB: [&str; 5] = ["overlap", "on_failure", "on_success", "owner", "grants"];
 const LATER_TASK: [&str; 4] = ["pipeline", "if", "uses", "for_each"];
 const LATER_TRIGGER: [&str; 2] = ["table_updated", "file_arrived"];
 
@@ -59,11 +60,12 @@ impl Project {
         Ok(project)
     }
 
-    /// The files the resources name, relative to the project's root.
+    /// The files the resources name, relative to the project's root, also those only a target's `patch` names.
     #[must_use]
     pub fn files(&self) -> Vec<(&Address, &str)> {
         let mut files = Vec::new();
-        for (address, resource) in &self.resources {
+        let patched = self.targets.values().flat_map(|t| &t.patched);
+        for (address, resource) in self.resources.iter().chain(patched) {
             match resource {
                 Resource::Table {
                     columns: Some(file),
@@ -165,6 +167,7 @@ fn read(text: &str) -> Read<Project> {
     top.finish(&LATER_TOP)?;
 
     let mut resources = BTreeMap::new();
+    let mut nodes = BTreeMap::new();
     for entry in resource_entries {
         let address: Address = entry
             .key
@@ -172,6 +175,7 @@ fn read(text: &str) -> Read<Project> {
             .map_err(|e: ProjectError| Fault::new(entry.line, e.to_string()))?;
         check_placeholders(&entry.key, &params, entry.line)?;
         check_node_placeholders(&entry.value, &params)?;
+        nodes.insert(address.clone(), entry.value.clone());
         let read = resource(address.kind(), entry)?;
         resources.insert(address, read);
     }
@@ -184,7 +188,7 @@ fn read(text: &str) -> Read<Project> {
     };
     for entry in targets {
         check_name(&entry.key, "target", entry.line)?;
-        let read = target(&project, entry.value)?;
+        let read = target(&project, &nodes, entry.value)?;
         if read.default
             && let Some((first, _)) = project.target(None)
         {
@@ -233,7 +237,7 @@ fn check_param(value: &str, kind: ParamKind, name: &str, line: usize) -> Read<()
     }
 }
 
-fn target(project: &Project, node: Node) -> Read<Target> {
+fn target(project: &Project, nodes: &BTreeMap<Address, Node>, node: Node) -> Read<Target> {
     let mut f = Fields::of(node, "a target")?;
     let platform = f.required("platform")?;
     let line = platform.line;
@@ -285,11 +289,25 @@ fn target(project: &Project, node: Node) -> Read<Target> {
     };
     let run_as = f.text("run_as")?;
     let mut patch = BTreeMap::new();
+    let mut changed = BTreeMap::new();
     for entry in f.entries("patch")? {
-        check_patch(&entry.key, &project.resources, entry.line)?;
         check_node_placeholders(&entry.value, &project.params)?;
+        let (address, field) = patched_field(&entry.key, nodes, entry.line)?;
+        let node = changed
+            .entry(address)
+            .or_insert_with(|| nodes.get(address).cloned().unwrap_or(entry.value.clone()));
+        set_field(node, &entry.key, field, &entry.value)?;
         let value = text_of(entry.value, &entry.key)?;
         patch.insert(entry.key, value);
+    }
+    let mut patched = BTreeMap::new();
+    for (address, value) in changed {
+        let entry = Entry {
+            key: address.to_string(),
+            line: value.line,
+            value,
+        };
+        patched.insert(address.clone(), resource(address.kind(), entry)?);
     }
     let mut params = BTreeMap::new();
     for entry in f.entries("params")? {
@@ -311,35 +329,85 @@ fn target(project: &Project, node: Node) -> Read<Target> {
         isolate,
         run_as,
         patch,
+        patched,
         params,
     })
 }
 
-/// A patch key is a declared address, a dot and a field path. Names may have dots, so the address is found
-/// among the declared ones.
-fn check_patch(key: &str, resources: &BTreeMap<Address, Resource>, line: usize) -> Read<()> {
-    let declared = resources.keys().any(|address| {
-        key.strip_prefix(&address.to_string())
-            .and_then(|rest| rest.strip_prefix('.'))
-            .is_some_and(|field| !field.is_empty())
-    });
-    if declared {
-        Ok(())
-    } else {
-        Err(Fault::new(
-            line,
-            format!("`{key}` is not a field of a declared resource (expected `kind/name.field`)"),
-        ))
+/// A patch key is a declared address, a dot and a field path. Names may have dots, so the address is the longest
+/// declared one that fits.
+fn patched_field<'a, 'k>(
+    key: &'k str,
+    nodes: &'a BTreeMap<Address, Node>,
+    line: usize,
+) -> Read<(&'a Address, &'k str)> {
+    nodes
+        .keys()
+        .filter_map(|address| {
+            let field = key
+                .strip_prefix(&address.to_string())?
+                .strip_prefix('.')
+                .filter(|field| !field.is_empty())?;
+            Some((address, field))
+        })
+        .min_by_key(|(_, field)| field.len())
+        .ok_or_else(|| {
+            Fault::new(
+                line,
+                format!(
+                    "`{key}` is not a field of a declared resource (expected `kind/name.field`)"
+                ),
+            )
+        })
+}
+
+/// Puts `value` at the field path. A patch changes what is declared: only a `trigger` may be new, so a mistyped
+/// task is not a task more.
+fn set_field(mut node: &mut Node, key: &str, path: &str, value: &Node) -> Read<()> {
+    let mut parts = path.split('.').peekable();
+    while let Some(part) = parts.next() {
+        if matches!(node.value, Value::Null) {
+            node.value = Value::Map(Vec::new());
+        }
+        let Value::Map(entries) = &mut node.value else {
+            let why = format!("`{key}`: there is no field `{part}` here");
+            return Err(Fault::new(value.line, why));
+        };
+        let last = parts.peek().is_none();
+        let at = match entries.iter().position(|e| e.key == part) {
+            Some(at) => at,
+            None if last || part == "trigger" => {
+                entries.push(Entry {
+                    key: part.to_owned(),
+                    line: value.line,
+                    value: Node {
+                        line: value.line,
+                        value: Value::Null,
+                    },
+                });
+                entries.len() - 1
+            }
+            None => {
+                let why = format!("`{key}`: there is no `{part}` to patch");
+                return Err(Fault::new(value.line, why));
+            }
+        };
+        let Some(entry) = entries.get_mut(at) else {
+            return Ok(());
+        };
+        node = &mut entry.value;
+        if last {
+            *node = value.clone();
+        }
     }
+    Ok(())
 }
 
 fn resource(kind: Kind, entry: Entry) -> Read<Resource> {
     let what = entry.key;
     let mut f = Fields::of(entry.value, &what)?;
     let read = match kind {
-        Kind::Schema => Resource::Schema {
-            owner: f.text("owner")?,
-        },
+        Kind::Schema => Resource::Schema,
         Kind::Table => Resource::Table {
             protect: f.flag("protect")?,
             columns: f.file("columns")?,
@@ -354,7 +422,7 @@ fn resource(kind: Kind, entry: Entry) -> Read<Resource> {
         Kind::Secret => Resource::Secret,
         Kind::Job => return job(f).map(Resource::Job),
     };
-    f.finish(&[])?;
+    f.finish(&LATER_RESOURCE)?;
     Ok(read)
 }
 
@@ -762,7 +830,34 @@ mod tests {
                 4,
                 "not a field of a declared resource",
             ),
+            (
+                "targets:\n  dev: { platform: https://a, workspace: w, patch: { job/j.tasks.b.sql: b.sql } }\nresources:\n  job/j: { compute: c, tasks: { a: { sql: a.sql } } }",
+                4,
+                "there is no `b` to patch",
+            ),
+            (
+                "targets:\n  dev: { platform: https://a, workspace: w, patch: { job/j.retires: 1 } }\nresources:\n  job/j: { compute: c, tasks: { a: { sql: a.sql } } }",
+                4,
+                "unknown field `retires`",
+            ),
+            ("moved: {}", 3, "`moved` is not in this version"),
+            ("released: {}", 3, "`released` is not in this version"),
             ("resources:\n  pipeline/p: {}", 4, "not in this version"),
+            (
+                "resources:\n  schema/a: { owner: \"group:eng\" }",
+                4,
+                "`owner` is not in this version",
+            ),
+            (
+                "resources:\n  job/j: { compute: c, owner: x, tasks: { a: { sql: a.sql } } }",
+                4,
+                "`owner` is not in this version",
+            ),
+            (
+                "resources:\n  table/t: { grants: {} }",
+                4,
+                "`grants` is not in this version",
+            ),
             (
                 "resources:\n  schema/workspace.${s}: {}",
                 4,

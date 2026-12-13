@@ -83,15 +83,19 @@ pub struct DeployArgs {
     pub json: bool,
 }
 
-/// `krishiv rollback -t <TARGET> [--to VERSION]`. Runs on the platform of the target.
+/// `krishiv rollback -t <TARGET> [--to DEPLOYMENT|VERSION]`. Runs on the platform of the target.
 #[derive(Debug, clap::Args)]
 pub struct RollbackArgs {
     /// The target; the default target when absent.
     #[arg(short = 't', long)]
     pub target: Option<String>,
-    /// The version to go back to (`sha256:...` or its first 12 digits); the previous one when absent.
-    #[arg(long, value_name = "VERSION")]
+    /// What to go back to: a deployment's id, or a version (`sha256:...` or its first 12 digits). When absent, the
+    /// newest earlier deployment that ended well and differs from the current one.
+    #[arg(long, value_name = "DEPLOYMENT|VERSION")]
     pub to: Option<String>,
+    /// Run the jobs as this identity instead of the one that deployment named.
+    #[arg(long, value_name = "IDENTITY")]
+    pub run_as: Option<String>,
     /// Do not ask before applying (required without a terminal).
     #[arg(short = 'y', long)]
     pub yes: bool,
@@ -268,7 +272,8 @@ fn report_as(
     let _ = if json {
         writeln!(err, "{}", e.to_json())
     } else {
-        writeln!(err, "krishiv {command}: {e}")
+        let details = e.details().into_iter().map(|line| format!("\n  {line}"));
+        writeln!(err, "krishiv {command}: {e}{}", details.collect::<String>())
     };
     e.exit_code().code()
 }

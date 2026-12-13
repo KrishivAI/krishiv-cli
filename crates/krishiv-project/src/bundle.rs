@@ -2,7 +2,7 @@
 //! The bundle: a tar of `krishiv.yaml` and the files it names. The same files give the same bytes on every
 //! machine, so the version, the bytes' SHA-256, says what was deployed.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
 use crate::manifest::Project;
@@ -15,6 +15,8 @@ const BLOCK: usize = 512;
 pub(crate) struct Bundle {
     pub(crate) version: Version,
     pub(crate) tar: Vec<u8>,
+    /// The packed files by name, as they were read for the tar.
+    pub(crate) files: BTreeMap<String, Vec<u8>>,
 }
 
 /// Packs the project in the folder `root`.
@@ -27,6 +29,7 @@ pub(crate) fn pack(root: &Path, project: &Project) -> Result<Bundle, ProjectErro
     let mut names: BTreeSet<&str> = project.files().into_iter().map(|(_, file)| file).collect();
     names.insert(PROJECT_FILE);
     let mut tar = Vec::new();
+    let mut files = BTreeMap::new();
     for name in names {
         let path = root.join(name);
         // A link in someone else's project must not upload a file of this machine.
@@ -45,10 +48,15 @@ pub(crate) fn pack(root: &Path, project: &Project) -> Result<Bundle, ProjectErro
         tar.extend_from_slice(&header);
         tar.extend_from_slice(&bytes);
         tar.resize(tar.len().next_multiple_of(BLOCK), 0);
+        files.insert(name.to_owned(), bytes);
     }
     tar.resize(tar.len() + 2 * BLOCK, 0);
     let version = Version::of(&tar);
-    Ok(Bundle { version, tar })
+    Ok(Bundle {
+        version,
+        tar,
+        files,
+    })
 }
 
 /// A ustar header of a plain file with no owner and no time; `None` when the name or the size does not fit.
