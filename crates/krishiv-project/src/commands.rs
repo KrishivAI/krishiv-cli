@@ -1,19 +1,22 @@
 // SPDX-License-Identifier: Apache-2.0
 //! The commands `krishiv init`, `dev`, `plan`, `deploy` and `rollback`, with their clap arguments.
 //!
-//! Each `run_*` returns the process exit code. Draft: `deploy` and `rollback` exit 1 with "not built yet".
+//! Each `run_*` returns the process exit code.
 
-use std::io::Write;
+use std::io::{IsTerminal, Write};
 use std::path::{Path, PathBuf};
 
 use krishiv_client::session::Session;
 
 use crate::ProjectError;
-use crate::remote::Connect;
+use crate::remote::{Connect, Console};
 use crate::template::{TEMPLATES, Template};
 
 /// How often `krishiv dev` looks for changed files.
 const WATCH_EVERY: std::time::Duration = std::time::Duration::from_millis(500);
+
+/// How often `krishiv deploy` and `rollback` look whether the platform is done.
+const LOOK_EVERY: std::time::Duration = std::time::Duration::from_secs(2);
 
 /// `krishiv init [TEMPLATE] [DIR]`. Runs on this machine.
 #[derive(Debug, clap::Args)]
@@ -64,9 +67,13 @@ pub struct DeployArgs {
     /// The target; the default target when absent.
     #[arg(short = 't', long)]
     pub target: Option<String>,
-    /// Apply exactly this plan (from `plan --out`); exit 6 when the target moved since it was made.
+    /// Apply exactly this plan (from `plan --out`); exit 6 when the target moved since it was made. Without it,
+    /// a plan is made now.
     #[arg(long, value_name = "FILE")]
     pub plan: Option<PathBuf>,
+    /// Parameter values that win over the target's, `name=value`. A plan file has its own.
+    #[arg(long = "param", value_name = "NAME=VALUE", conflicts_with = "plan")]
+    pub params: Vec<String>,
     /// Do not ask before applying (required without a terminal).
     #[arg(short = 'y', long)]
     pub yes: bool,
@@ -176,23 +183,71 @@ pub fn run_plan_on(
     connect: &mut Connect<'_>,
     out: &mut dyn Write,
 ) -> i32 {
-    let result = crate::remote::plan(args, root, connect, out);
-    if let (true, Err(e)) = (args.json, &result) {
+    report_as(
+        args.json,
+        crate::remote::plan(args, root, connect, out),
+        "plan",
+    )
+}
+
+/// Runs `krishiv deploy` on the project in the folder `root`, as whoever is signed in to the target's platform;
+/// the process exit code.
+pub fn run_deploy(args: &DeployArgs, root: &Path) -> i32 {
+    on_console(|io| run_deploy_on(args, root, io))
+}
+
+/// As [`run_deploy`], with what `io` gives.
+pub fn run_deploy_on(args: &DeployArgs, root: &Path, io: &mut Console<'_>) -> i32 {
+    report_as(args.json, crate::deploy::deploy(args, root, io), "deploy")
+}
+
+/// Runs `krishiv rollback` on the project in the folder `root`, as whoever is signed in to the target's platform;
+/// the process exit code.
+pub fn run_rollback(args: &RollbackArgs, root: &Path) -> i32 {
+    on_console(|io| run_rollback_on(args, root, io))
+}
+
+/// As [`run_rollback`], with what `io` gives.
+pub fn run_rollback_on(args: &RollbackArgs, root: &Path, io: &mut Console<'_>) -> i32 {
+    report_as(
+        args.json,
+        crate::deploy::rollback(args, root, io),
+        "rollback",
+    )
+}
+
+/// Runs a command with the process's terminal and the stored sign-in.
+fn on_console(run: impl FnOnce(&mut Console<'_>) -> i32) -> i32 {
+    // The question goes to stderr, so both ends have to be a terminal.
+    let terminal = std::io::stdin().is_terminal() && std::io::stderr().is_terminal();
+    let mut ask = ask_on_terminal;
+    run(&mut Console {
+        connect: &mut |platform| Ok(Box::new(Session::open(platform)?)),
+        ask: terminal.then_some(&mut ask),
+        pause: &mut || std::thread::sleep(LOOK_EVERY),
+        out: &mut std::io::stdout(),
+    })
+}
+
+/// Anything but `y` or `yes` is no.
+fn ask_on_terminal(question: &str) -> bool {
+    let mut err = std::io::stderr().lock();
+    let mut answer = String::new();
+    write!(err, "{question} [y/N] ")
+        .and_then(|()| err.flush())
+        .and_then(|()| std::io::stdin().read_line(&mut answer))
+        .is_ok()
+        && matches!(answer.trim().to_lowercase().as_str(), "y" | "yes")
+}
+
+/// As [`report`], with the error as one JSON object when `json`.
+fn report_as(json: bool, result: Result<(), ProjectError>, command: &str) -> i32 {
+    if let (true, Err(e)) = (json, &result) {
         // A closed stderr leaves only the exit code to report the failure.
         let _ = writeln!(std::io::stderr().lock(), "{}", e.to_json());
         return e.exit_code().code();
     }
-    report(result, "plan")
-}
-
-/// Runs `krishiv deploy`; the process exit code.
-pub fn run_deploy(_args: &DeployArgs) -> i32 {
-    report(Err(ProjectError::NotBuilt("deploy")), "deploy")
-}
-
-/// Runs `krishiv rollback`; the process exit code.
-pub fn run_rollback(_args: &RollbackArgs) -> i32 {
-    report(Err(ProjectError::NotBuilt("rollback")), "rollback")
+    report(result, command)
 }
 
 fn report(result: Result<(), ProjectError>, command: &str) -> i32 {

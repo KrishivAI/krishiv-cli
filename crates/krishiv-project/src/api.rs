@@ -84,6 +84,20 @@ pub enum DeploymentState {
     Superseded,
 }
 
+impl DeploymentState {
+    /// Reads the word the platform uses.
+    #[must_use]
+    pub fn parse(word: &str) -> Option<Self> {
+        match word {
+            "applying" => Some(Self::Applying),
+            "done" => Some(Self::Done),
+            "partial" => Some(Self::Partial),
+            "superseded" => Some(Self::Superseded),
+            _ => None,
+        }
+    }
+}
+
 /// One resource of a deployment.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ResourceState {

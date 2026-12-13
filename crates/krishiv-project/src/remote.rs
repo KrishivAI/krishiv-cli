@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-//! `krishiv plan` against a platform: the bundle goes up, the platform's plan comes back and is printed.
+//! A target's platform, and `krishiv plan`: the bundle goes up, the platform's plan comes back and is printed.
 
 use std::collections::BTreeMap;
 use std::io::Write;
@@ -32,6 +32,18 @@ impl Platform for Session {
 /// Gives the platform at an address.
 pub type Connect<'a> = dyn FnMut(&str) -> Result<Box<dyn Platform>, Error> + 'a;
 
+/// What `krishiv deploy` and `krishiv rollback` work with.
+pub struct Console<'a> {
+    /// Gives the platform at an address.
+    pub connect: &'a mut Connect<'a>,
+    /// Asks a yes-or-no question; `None` when there is no terminal to ask on.
+    pub ask: Option<&'a mut dyn FnMut(&str) -> bool>,
+    /// Waits before the next look at a deployment that is still applying.
+    pub pause: &'a mut dyn FnMut(),
+    /// Where the result goes.
+    pub out: &'a mut dyn Write,
+}
+
 /// Makes a plan for the target and prints it on `out`.
 pub(crate) fn plan(
     args: &PlanArgs,
@@ -41,27 +53,7 @@ pub(crate) fn plan(
 ) -> Result<(), ProjectError> {
     let project = Project::open(root)?;
     let (name, target) = find_target(&project, args.target.as_deref())?;
-    let params = overrides(&project, target, &args.params)?;
-    let bundle = bundle::pack(root, &project)?;
-
-    let mut platform = connect(&target.platform)?;
-    let path = api::bundle_path(&target.workspace, &project.name, &bundle.version);
-    platform
-        .send("PUT", &path, Body::Bytes("application/x-tar", &bundle.tar))?
-        .ok()?;
-    let path = api::target_path(&target.workspace, &project.name, name) + "/deployments:plan";
-    let request = json!({"bundle": bundle.version.as_str(), "params": params});
-    let answer = platform.send("POST", &path, Body::Json(&request))?.json()?;
-    let plan = read_plan(&answer)?;
-    if plan.target != name || plan.version != bundle.version {
-        return Err(ProjectError::Failed(format!(
-            "the platform's plan is of {} for `{}`, not of {} for `{name}`",
-            plan.version.short(),
-            plan.target,
-            bundle.version.short()
-        )));
-    }
-
+    let (_, answer, plan) = make_plan(root, &project, name, target, &args.params, connect)?;
     if let Some(file) = &args.out {
         std::fs::write(file, format!("{answer:#}\n")).map_err(|source| ProjectError::Io {
             path: file.display().to_string(),
@@ -78,8 +70,42 @@ pub(crate) fn plan(
     Ok(())
 }
 
+/// Uploads the project's bundle and has the platform plan it: the connection, the platform's answer and the plan
+/// in it.
+pub(crate) fn make_plan(
+    root: &Path,
+    project: &Project,
+    name: &str,
+    target: &Target,
+    params: &[String],
+    connect: &mut Connect<'_>,
+) -> Result<(Box<dyn Platform>, Value, Plan), ProjectError> {
+    let params = overrides(project, target, params)?;
+    let bundle = bundle::pack(root, project)?;
+
+    let mut platform = connect(&target.platform)?;
+    let path = api::bundle_path(&target.workspace, &project.name, &bundle.version);
+    platform
+        .send("PUT", &path, Body::Bytes("application/x-tar", &bundle.tar))?
+        .ok()?;
+    let path = api::target_path(&target.workspace, &project.name, name) + "/deployments:plan";
+    let request = json!({"bundle": bundle.version.as_str(), "params": params});
+    let answer = platform.send("POST", &path, Body::Json(&request))?.json()?;
+    let plan = read_plan(&answer)
+        .map_err(|why| ProjectError::Failed(format!("the platform's plan: {why}")))?;
+    if plan.target != name || plan.version != bundle.version {
+        return Err(ProjectError::Failed(format!(
+            "the platform's plan is of {} for `{}`, not of {} for `{name}`",
+            plan.version.short(),
+            plan.target,
+            bundle.version.short()
+        )));
+    }
+    Ok((platform, answer, plan))
+}
+
 /// The target `-t` names, else the default one.
-fn find_target<'a>(
+pub(crate) fn find_target<'a>(
     project: &'a Project,
     name: Option<&str>,
 ) -> Result<(&'a str, &'a Target), ProjectError> {
@@ -129,7 +155,7 @@ fn overrides<'a>(
 
 /// Reads the platform's plan. An action or a kind this version does not know is an error: printing the rest
 /// would hide a change.
-fn read_plan(doc: &Value) -> Result<Plan, ProjectError> {
+pub(crate) fn read_plan(doc: &Value) -> Result<Plan, String> {
     let changes = list(doc, "changes")?.iter().map(|item| {
         let fields = match item.get("fields") {
             None => Vec::new(),
@@ -164,41 +190,40 @@ fn read_plan(doc: &Value) -> Result<Plan, ProjectError> {
             _ => Some(version(doc, "base")?),
         },
         version: version(doc, "version")?,
-        changes: changes.collect::<Result<_, ProjectError>>()?,
-        drift: drift.collect::<Result<_, ProjectError>>()?,
+        changes: changes.collect::<Result<_, String>>()?,
+        drift: drift.collect::<Result<_, String>>()?,
     })
 }
 
-fn bad(key: &str) -> ProjectError {
-    ProjectError::Failed(format!("the platform's plan has no valid `{key}`"))
+pub(crate) fn bad(key: &str) -> String {
+    format!("there is no valid `{key}` in it")
 }
 
-fn text(doc: &Value, key: &str) -> Result<String, ProjectError> {
+pub(crate) fn text(doc: &Value, key: &str) -> Result<String, String> {
     doc.get(key)
         .and_then(Value::as_str)
         .map(printable)
         .ok_or_else(|| bad(key))
 }
 
-fn version(doc: &Value, key: &str) -> Result<Version, ProjectError> {
+pub(crate) fn version(doc: &Value, key: &str) -> Result<Version, String> {
     Version::parse(&text(doc, key)?).ok_or_else(|| bad(key))
 }
 
-fn address(item: &Value) -> Result<crate::Address, ProjectError> {
-    // The platform's mistake, not the command line's.
+fn address(item: &Value) -> Result<crate::Address, String> {
     text(item, "address")?
         .parse()
-        .map_err(|e: ProjectError| ProjectError::Failed(format!("the platform's plan: {e}")))
+        .map_err(|e: ProjectError| e.to_string())
 }
 
-fn list<'a>(doc: &'a Value, key: &str) -> Result<&'a Vec<Value>, ProjectError> {
+pub(crate) fn list<'a>(doc: &'a Value, key: &str) -> Result<&'a Vec<Value>, String> {
     doc.get(key)
         .and_then(Value::as_array)
         .ok_or_else(|| bad(key))
 }
 
 /// The plan as text. `file` is where `--out` wrote it.
-fn describe(plan: &Plan, target: &Target, file: Option<&str>) -> String {
+pub(crate) fn describe(plan: &Plan, target: &Target, file: Option<&str>) -> String {
     let versions = match &plan.base {
         None => format!("first deploy, version {}", plan.version.short()),
         Some(base) => format!("version {} -> {}", base.short(), plan.version.short()),

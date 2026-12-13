@@ -30,7 +30,7 @@ impl ExitCode {
 
     /// The code with this number; any number not listed above is a plain failure.
     #[cfg(feature = "commands")]
-    fn of(code: i32) -> Self {
+    pub(crate) fn of(code: i32) -> Self {
         [
             Self::Usage,
             Self::NotRun,
@@ -69,21 +69,35 @@ pub enum ProjectError {
     /// The named target is not in `krishiv.yaml`.
     #[error("no target `{0}` in krishiv.yaml")]
     NoTarget(String),
-    /// The target changed since the plan was made; run `krishiv plan` again.
-    #[error(
-        "target `{target}` is at version {actual}, the plan was made against {planned}; run `krishiv plan -t {target}` again"
-    )]
-    Stale {
+    /// Another deployment or a rollback replaced this one before it was done.
+    #[error("deployment {id} was replaced by a later change to `{target}` before it was done")]
+    Superseded {
         /// The target.
         target: String,
-        /// The version the plan expected.
-        planned: String,
-        /// The version the server has.
-        actual: String,
+        /// The platform's id of the deployment.
+        id: String,
     },
+    /// The target has no such version to go back to.
+    #[error("{0}")]
+    NoVersion(String),
+    /// The answer to the question was no.
+    #[error("not confirmed; the target is unchanged")]
+    Declined,
     /// What the command ran did not succeed.
     #[error("{0}")]
     Failed(String),
+    /// The platform accepted a deployment, and how it ended could not be read.
+    #[cfg(feature = "commands")]
+    #[error(
+        "deployment {id} was accepted and may still be applying, but its state could not be read: {source}"
+    )]
+    Unwatched {
+        /// The platform's id of the deployment.
+        id: String,
+        /// Why not.
+        #[source]
+        source: krishiv_client::session::Error,
+    },
     /// The command is part of the draft and not built yet.
     #[error("`krishiv {0}` is not built yet")]
     NotBuilt(&'static str),
@@ -109,9 +123,16 @@ impl ProjectError {
         if let Self::Platform(e) = self {
             return e.to_json();
         }
+        if let Self::Unwatched { source, .. } = self {
+            let mut doc = source.to_json();
+            doc["error"]["message"] = self.to_string().into();
+            return doc;
+        }
         let code = match self.exit_code() {
             ExitCode::Usage => "usage",
             ExitCode::Conflict => "conflict",
+            ExitCode::NotFound => "not_found",
+            ExitCode::NotRun => "not_run",
             _ => "failed",
         };
         serde_json::json!({"error": {
@@ -131,9 +152,11 @@ impl ProjectError {
             Self::Invalid { .. } | Self::Usage(_) | Self::Address { .. } | Self::NoTarget(_) => {
                 ExitCode::Usage
             }
-            Self::Stale { .. } => ExitCode::Conflict,
+            Self::Superseded { .. } => ExitCode::Conflict,
+            Self::NoVersion(_) => ExitCode::NotFound,
+            Self::Declined => ExitCode::NotRun,
             #[cfg(feature = "commands")]
-            Self::Platform(e) => ExitCode::of(e.exit_code()),
+            Self::Platform(e) | Self::Unwatched { source: e, .. } => ExitCode::of(e.exit_code()),
             Self::Failed(_) | Self::NotBuilt(_) | Self::Io { .. } => ExitCode::Failed,
         }
     }
@@ -175,12 +198,31 @@ mod tests {
         assert_eq!(doc["error"]["message"], "no target `qa` in krishiv.yaml");
     }
 
+    #[cfg(feature = "commands")]
     #[test]
-    fn a_stale_plan_is_a_conflict() {
-        let e = ProjectError::Stale {
+    fn a_deployment_lost_sight_of_keeps_the_reason_and_its_id() {
+        let answer = krishiv_client::session::Answer::new(403, Vec::new());
+        let lost = answer.ok().err().map(|source| ProjectError::Unwatched {
+            id: "d1".into(),
+            source,
+        });
+        assert_eq!(
+            lost.as_ref().map(ProjectError::exit_code),
+            Some(ExitCode::Auth)
+        );
+        let doc = lost.map(|e| e.to_json()).unwrap_or_default();
+        let message = doc["error"]["message"].as_str().unwrap_or("");
+        assert!(
+            message.starts_with("deployment d1 was accepted"),
+            "{message}"
+        );
+    }
+
+    #[test]
+    fn a_replaced_deployment_is_a_conflict() {
+        let e = ProjectError::Superseded {
             target: "staging".into(),
-            planned: "a".into(),
-            actual: "b".into(),
+            id: "d1".into(),
         };
         assert_eq!(e.exit_code(), ExitCode::Conflict);
     }
