@@ -30,12 +30,13 @@ pub fn target_path(workspace: &str, project: &str, target: &str) -> String {
     format!("/api/v1/w/{workspace}/projects/{project}/targets/{target}")
 }
 
-/// The path a bundle is uploaded to.
+/// The path a bundle is uploaded to. The version's `:` is encoded: in the last segment of a path a plain one starts
+/// the name of an action.
 #[must_use]
 pub fn bundle_path(workspace: &str, project: &str, version: &Version) -> String {
     format!(
         "/api/v1/w/{workspace}/projects/{project}/bundles/{}",
-        version.as_str()
+        version.as_str().replace(':', "%3A")
     )
 }
 

@@ -417,7 +417,9 @@ fn step_4_first_plan_creates_every_resource() {
     };
     let version = body["bundle"].as_str().unwrap_or("");
     let project = "/api/v1/w/staging/projects/p";
-    assert_eq!(*upload, format!("PUT {project}/bundles/{version}"));
+    let encoded = version.replace("sha256:", "sha256%3A");
+    assert_ne!(encoded, version);
+    assert_eq!(*upload, format!("PUT {project}/bundles/{encoded}"));
     assert_eq!(kind, "application/x-tar");
     assert_eq!(
         *request,
