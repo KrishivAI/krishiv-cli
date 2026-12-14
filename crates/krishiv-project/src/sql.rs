@@ -1,8 +1,12 @@
 // SPDX-License-Identifier: Apache-2.0
 //! Splits a SQL file into its statements, as Spark's grammar reads strings, comments and quoted names.
+//!
+//! Two rare texts are read differently. A `r` after a letter outside ASCII starts a raw string here, where Spark sees
+//! the end of a name. And `--` in a name with a scheme (`scheme://a--b`) starts a comment here.
 
 /// The statements of a script, without the `;` between them. A part with only comments is not one. A script that
-/// starts with `BEGIN` (after a label, if it has one) is one compound statement up to the end of the file.
+/// starts with `BEGIN` is one compound statement up to the end of the file. Spark takes no label before that `BEGIN`; a
+/// script with one is kept whole too, so that Spark's error is about the label.
 ///
 /// # Errors
 ///

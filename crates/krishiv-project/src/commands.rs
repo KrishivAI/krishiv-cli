@@ -89,8 +89,9 @@ pub struct RollbackArgs {
     /// The target; the default target when absent.
     #[arg(short = 't', long)]
     pub target: Option<String>,
-    /// What to go back to: a deployment's id, or a version (`sha256:...` or its first 12 digits). When absent, the
-    /// newest earlier deployment that ended well and differs from the current one.
+    /// What to go back to: a deployment's id, or a version (`sha256:...` or its first 12 digits). 12 to 64
+    /// hexadecimal digits without a `-` are read as a version. When absent, the newest earlier deployment that ended
+    /// well and differs from the current one.
     #[arg(long, value_name = "DEPLOYMENT|VERSION")]
     pub to: Option<String>,
     /// Run the jobs as this identity instead of the one that deployment named.

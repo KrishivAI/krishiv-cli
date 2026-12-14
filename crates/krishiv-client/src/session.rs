@@ -39,7 +39,8 @@ impl Error {
         self.api()?.details.as_ref()
     }
 
-    /// A connection to `host` that broke; what a test's platform gives.
+    /// A connection to `host` that broke; what a test's platform gives. Not part of the crate's API.
+    #[doc(hidden)]
     #[must_use]
     pub fn broken(host: &str, source: std::io::Error) -> Self {
         Self(HttpError::Io(host.to_owned(), source).into())
