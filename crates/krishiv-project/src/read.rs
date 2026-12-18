@@ -426,19 +426,43 @@ fn resource(kind: Kind, entry: Entry) -> Read<Resource> {
     Ok(read)
 }
 
+/// Most tasks in one job: the platform's limit for a job definition.
+const MAX_TASKS: usize = 100;
+/// Most retries of one task: the platform's limit for a job definition.
+const MAX_RETRIES: u32 = 10;
+
 fn job(mut f: Fields) -> Read<Job> {
     let line = f.line;
     let compute = f.required("compute")?;
     let compute = text_of(compute, "compute")?;
     let trigger = f.take("trigger").map(trigger).transpose()?;
     let retries = match f.take("retries") {
-        Some(node) => number(node, "retries")?,
+        Some(node) => {
+            let at = node.line;
+            let retries = number(node, "retries")?;
+            if retries > MAX_RETRIES {
+                return Err(Fault::new(
+                    at,
+                    format!("`retries` is at most {MAX_RETRIES}, the platform's limit"),
+                ));
+            }
+            retries
+        }
         None => 0,
     };
     let mut tasks = BTreeMap::new();
     let mut waits = Vec::new();
     for entry in f.entries("tasks")? {
         check_name(&entry.key, "task", entry.line)?;
+        if entry.key.contains('-') {
+            return Err(Fault::new(
+                entry.line,
+                format!(
+                    "`{}` is not a task name: the platform's task keys have no `-`; use `_`",
+                    entry.key
+                ),
+            ));
+        }
         let read = task(entry.value)?;
         waits.extend(read.after.iter().map(|a| (entry.line, a.clone())));
         tasks.insert(entry.key, read);
@@ -446,6 +470,12 @@ fn job(mut f: Fields) -> Read<Job> {
     f.finish(&LATER_JOB)?;
     if tasks.is_empty() {
         return Err(Fault::new(line, "a job needs at least one task"));
+    }
+    if tasks.len() > MAX_TASKS {
+        return Err(Fault::new(
+            line,
+            format!("a job has at most {MAX_TASKS} tasks, the platform's limit"),
+        ));
     }
     if let Some((line, name)) = waits.iter().find(|(_, name)| !tasks.contains_key(name)) {
         return Err(Fault::new(*line, format!("`after`: no task `{name}`")));
@@ -761,6 +791,22 @@ mod tests {
     }
 
     #[test]
+    fn a_job_has_at_most_the_platforms_number_of_tasks() {
+        let job = |n: usize| {
+            let tasks: String = (0..n)
+                .map(|i| format!("      t{i}: {{ sql: a.sql }}\n"))
+                .collect();
+            format!(
+                "format: 1\nproject: p\nresources:\n  job/j:\n    compute: c\n    tasks:\n{tasks}"
+            )
+        };
+        assert!(Project::parse(&job(100)).is_ok());
+        let e = fault(&job(101));
+        assert!(e.starts_with("krishiv.yaml:5: "), "{e}");
+        assert!(e.contains("at most 100 tasks"), "{e}");
+    }
+
+    #[test]
     fn tasks_run_after_what_they_name_whatever_their_names() {
         let p = Project::parse(
             "format: 1\nproject: p\nresources:\n  job/j:\n    compute: c\n    tasks:\n      \
@@ -942,6 +988,22 @@ mod tests {
                 "resources:\n  job/j:\n    compute: c\n    retries: many\n    tasks: { a: { sql: a.sql } }",
                 6,
                 "a whole number",
+            ),
+            (
+                "resources:\n  job/j:\n    compute: c\n    retries: 11\n    tasks: { a: { sql: a.sql } }",
+                6,
+                "`retries` is at most 10",
+            ),
+            (
+                "resources:\n  job/j:\n    compute: c\n    tasks:\n      load-orders: { sql: a.sql }",
+                7,
+                "the platform's task keys have no `-`",
+            ),
+            (
+                "targets:\n  dev: { platform: https://a, workspace: w, patch: { job/j.retries: 11 } }\n\
+                 resources:\n  job/j:\n    compute: c\n    tasks: { a: { sql: a.sql } }",
+                4,
+                "`retries` is at most 10",
             ),
         ] {
             let e = fault(&format!("format: 1\nproject: p\n{body}\n"));
