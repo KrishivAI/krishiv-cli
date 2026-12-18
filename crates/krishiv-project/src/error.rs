@@ -148,7 +148,9 @@ impl ProjectError {
             return Vec::new();
         };
         let items = |key: &str| {
-            let list = e.details().and_then(|d| d.get(key)?.as_array());
+            let list = e
+                .details()
+                .and_then(|d| d.as_object()?.get(key)?.as_array());
             list.into_iter().flatten()
         };
         let text = |item: &Value, key: &str| {
@@ -159,16 +161,14 @@ impl ProjectError {
             let parts: Vec<_> = parts.into_iter().flatten().collect();
             (!parts.is_empty()).then(|| parts.join("  "))
         };
-        let problems = items("problems").filter_map(|p| {
-            let place: Vec<_> = ["address", "field"]
-                .into_iter()
-                .filter_map(|key| text(p, key))
-                .collect();
-            let message = text(p, "message")?;
-            Some(if place.is_empty() {
-                message
-            } else {
-                format!("{}: {message}", place.join(" "))
+        // An `invalid_request` lists its field problems as `details` itself; `field` is
+        // `resources.<address>[.spec.<field>]`.
+        let fields = e.details().and_then(Value::as_array).into_iter().flatten();
+        let problems = fields.filter_map(|p| {
+            let problem = text(p, "problem")?;
+            Some(match text(p, "field") {
+                Some(field) => format!("{field}: {problem}"),
+                None => problem,
             })
         });
         let deployments = items("deployments").filter_map(|d| {

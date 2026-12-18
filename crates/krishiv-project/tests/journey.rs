@@ -980,19 +980,19 @@ fn step_5_deploy_sends_a_plan_that_only_records() {
 fn step_5_deploy_prints_every_problem_of_a_plan() {
     let root = project();
     let problems = json!([
-        {"address": "job/daily_revenue", "field": "/triggers/0/time_zone", "message": "no such zone\u{1b}[2J"},
-        {"message": "a plan has at most 200 resources"},
+        {"field": "resources.job/daily_revenue.spec.triggers", "problem": "no such zone\u{1b}[2J"},
+        {"problem": "a plan has at most 200 resources"},
     ]);
-    let answer = json!({"error": {"message": "2 problems", "details": {"problems": problems}}});
+    let answer = json!({"error": {"message": "2 problems", "details": problems}});
     let platform = FakePlatform::new(move |_| (400, answer.clone()));
     let ran = apply(root.path(), &platform, &["deploy", "-y"], None);
     assert_eq!((ran.code, ran.out.as_str()), (1, ""));
-    let end = "2 problems\n  job/daily_revenue /triggers/0/time_zone: no such zone[2J\n  a plan has at \
+    let end = "2 problems\n  resources.job/daily_revenue.spec.triggers: no such zone[2J\n  a plan has at \
                most 200 resources\n";
     assert!(ran.err.ends_with(end), "{}", ran.err);
     let ran = apply(root.path(), &platform, &["deploy", "-y", "--json"], None);
     let doc: Value = serde_json::from_str(&ran.err).unwrap_or_default();
-    assert_eq!(doc["error"]["details"]["problems"], problems);
+    assert_eq!(doc["error"]["details"], problems);
 }
 
 #[test]

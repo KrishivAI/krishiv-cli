@@ -13,7 +13,8 @@
 //! The platform reads no `krishiv.yaml`: the plan request carries the resolved resources. A rollback is a plan like
 //! any other, so it is shown, checked and deployed the same way.
 //!
-//! A refusal lists what it is about in the error's `details`: `problems` (`{address, field, message}`),
+//! A refusal lists what it is about in the error's `details`: for an `invalid_request`, the list of field problems
+//! itself (`[{field, problem}]`, `field` is `resources.<address>[.spec.<field>]`); otherwise an object with
 //! `deployments` (`{id, version, by}`, what a rollback can go back to) or `objects` (`{address}`).
 
 #[cfg(feature = "commands")]
