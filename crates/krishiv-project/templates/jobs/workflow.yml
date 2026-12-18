@@ -23,7 +23,10 @@ jobs:
         run: |
           curl -fsSL https://krishiv.ai/install.sh | sh
           echo "$HOME/.local/bin" >> "$GITHUB_PATH"
-      - if: github.event_name == 'pull_request'
+      # GitHub gives a pull request from a fork no secrets, so there is nothing to sign in with.
+      - if: github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository
         run: krishiv plan -t staging
+      - if: github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository
+        run: echo "::notice::No plan for a pull request from a fork, which gets no secrets."
       - if: github.event_name == 'push'
         run: krishiv deploy -t staging -y
