@@ -44,14 +44,14 @@ impl Scratch {
             .map_or(0, |d| d.as_nanos());
         let path =
             std::env::temp_dir().join(format!("krishiv-setup-{}-{nanos}", std::process::id()));
-        let mut builder = std::fs::DirBuilder::new();
+        // Not recursive: a folder someone else made under this name is an error, not ours to use.
         #[cfg(unix)]
         {
             use std::os::unix::fs::DirBuilderExt;
-            builder.mode(0o700);
+            std::fs::DirBuilder::new().mode(0o700).create(&path)?;
         }
-        // Not recursive: a folder someone else made under this name is an error, not ours to use.
-        builder.create(&path)?;
+        #[cfg(not(unix))]
+        std::fs::create_dir(&path)?;
         Ok(Self(path))
     }
 }
