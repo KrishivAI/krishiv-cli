@@ -1,0 +1,5 @@
+order_id: bigint
+customer: string
+order_date: date
+amount: decimal(10,2)
+status: string

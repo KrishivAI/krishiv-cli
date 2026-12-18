@@ -139,6 +139,12 @@ impl BaseUrl {
         }
     }
 
+    /// Whether both are the address of one platform.
+    pub(crate) fn is_same(&self, other: &Self) -> bool {
+        self.host.eq_ignore_ascii_case(&other.host)
+            && (self.tls, self.port, &self.prefix) == (other.tls, other.port, &other.prefix)
+    }
+
     /// The address as text, e.g. `https://example.com:8443/base`.
     pub(crate) fn to_url(&self) -> String {
         let scheme = if self.tls { "https" } else { "http" };
@@ -226,6 +232,17 @@ impl Client {
         bearer: Option<&str>,
         json: Option<&[u8]>,
     ) -> Result<Response, HttpError> {
+        self.send_body(method, path, bearer, json.map(|b| ("application/json", b)))
+    }
+
+    /// As [`Client::send`], with a body of any media type.
+    pub(crate) fn send_body(
+        &self,
+        method: &str,
+        path: &str,
+        bearer: Option<&str>,
+        body: Option<(&str, &[u8])>,
+    ) -> Result<Response, HttpError> {
         let authority = self.base.authority();
         let mut head = format!(
             "{method} {}{path} HTTP/1.1\r\nHost: {authority}\r\nUser-Agent: krishiv-cli/{}\r\n\
@@ -239,11 +256,12 @@ impl Client {
             }
             head.push_str(&format!("Authorization: Bearer {token}\r\n"));
         }
-        let body = json.unwrap_or_default();
-        if json.is_some() {
-            head.push_str("Content-Type: application/json\r\n");
+        if let Some((media_type, _)) = body {
+            head.push_str(&format!("Content-Type: {media_type}\r\n"));
         }
-        if json.is_some() || matches!(method, "POST" | "PUT" | "PATCH") {
+        let has_body = body.is_some();
+        let body = body.map(|(_, bytes)| bytes).unwrap_or_default();
+        if has_body || matches!(method, "POST" | "PUT" | "PATCH") {
             head.push_str(&format!("Content-Length: {}\r\n", body.len()));
         }
         head.push_str("\r\n");
