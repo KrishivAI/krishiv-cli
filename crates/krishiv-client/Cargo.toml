@@ -13,6 +13,7 @@ keywords = ["krishiv", "spark", "cli", "client"]
 categories = ["api-bindings", "command-line-utilities"]
 
 [dependencies]
+aws-lc-rs = { workspace = true, optional = true }
 clap = { workspace = true, optional = true }
 rustls.workspace = true
 rustls-platform-verifier.workspace = true
@@ -32,7 +33,7 @@ tempfile.workspace = true
 [features]
 # The command library (`login`, `whoami`, `logout` and their flags) for a binary built with clap.
 default = ["commands"]
-commands = ["dep:clap", "dep:rustix", "dep:signal-hook"]
+commands = ["dep:aws-lc-rs", "dep:clap", "dep:rustix", "dep:signal-hook"]
 
 [[example]]
 name = "krishiv"

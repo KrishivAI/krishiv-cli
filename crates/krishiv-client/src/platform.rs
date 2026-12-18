@@ -1,8 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0
-//! `krishiv platform init | status | start | stop`: a platform installed on this machine by its installer
+//! `krishiv platform setup | init | status | start | stop`: a platform installed on this machine by its installer
 //! (`install.sh`, compose or single-binary form). The installer writes the installation's own host command,
 //! `<dir>/krishiv`, next to `.install.json`; these commands call it, so they carry no platform code and stay in
-//! step with the installed release. `--print` prints the command instead of running it.
+//! step with the installed release. `--print` prints the command instead of running it. `setup` is the one that runs
+//! the installer itself ([`setup`](self::setup) module).
 
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -11,6 +12,10 @@ use std::process::{Command, Stdio};
 use serde_json::Value;
 
 use crate::api::{self, EXIT_FAILED, PlatformError};
+
+mod setup;
+
+pub use setup::SetupArgs;
 
 /// `krishiv platform`.
 #[derive(Debug, clap::Args)]
@@ -30,10 +35,14 @@ pub struct PlatformArgs {
     pub(crate) command: PlatformCommand,
 }
 
-/// A `krishiv platform` command. Each runs the installation's host command `<dir>/krishiv`; its exit code is
+/// A `krishiv platform` command. Each but `setup` runs the installation's host command `<dir>/krishiv`; its exit code is
 /// this command's when it is 0 or 1, and any other code is reported and ends with 1 (130 after Ctrl-C).
 #[derive(Debug, clap::Subcommand)]
 pub enum PlatformCommand {
+    /// Install a platform release: download its `install.sh`, check the SHA-256 against the release's
+    /// `SHA256SUMS`, and run it. The exit code is the installer's (0 done or already installed, 1 failed,
+    /// 2 something is missing, 3 an install exists, 64 usage).
+    Setup(SetupArgs),
     /// First-run setup: `<dir>/krishiv admin init`, which prints a one-use setup link for the first admin.
     Init(InitArgs),
     /// Whether the platform is ready, its version and addresses.
@@ -155,9 +164,14 @@ pub(crate) fn platform(
         PlatformError::Usage(format!("cannot make {} absolute: {e}", dir.display()))
     })?;
     let dir = dir.as_path();
+    if let PlatformCommand::Setup(setup_args) = &args.command {
+        return setup::setup(setup_args, dir, args.print, runner, out);
+    }
     let form = read_form(dir)?;
     let host = dir.join("krishiv");
     let words: Vec<String> = match &args.command {
+        // Returned above.
+        PlatformCommand::Setup(_) => Vec::new(),
         PlatformCommand::Init(init) => {
             let mut w = vec!["admin".to_owned(), "init".to_owned()];
             if init.recover {
