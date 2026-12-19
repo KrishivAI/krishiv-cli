@@ -23,7 +23,7 @@ const RELEASES: &str = "https://github.com/KrishivAI/krishiv-platform/releases/d
 /// `krishiv platform setup`.
 #[derive(Debug, clap::Args)]
 pub struct SetupArgs {
-    /// Then open the setup page in this machine's browser (`<dir>/krishiv setup --open`).
+    /// Then open the setup page in this machine's browser (the host command's `setup --open`).
     #[arg(long)]
     pub(crate) open: bool,
     /// The platform release to install, for example `0.1.0`.
@@ -143,7 +143,6 @@ pub(super) fn setup(
     let base = format!("{RELEASES}/v{release}");
     let script_url = format!("{base}/install.sh");
     let sums_url = format!("{base}/SHA256SUMS");
-    let host = dir.join("krishiv");
     let folder = dir
         .to_str()
         .ok_or_else(|| PlatformError::Usage(format!("{} is not valid UTF-8", dir.display())))?;
@@ -162,7 +161,7 @@ pub(super) fn setup(
             let _ = writeln!(
                 out,
                 "{} setup --open",
-                shell_word(&host.display().to_string())
+                shell_word(&super::host_command(dir).display().to_string())
             );
         }
         return Ok(0);
@@ -202,6 +201,8 @@ pub(super) fn setup(
     if code != 0 || !args.open {
         return Ok(code);
     }
+    // Looked up only now: the installer has written it.
+    let host = super::host_command(dir);
     trusted(dir, &host)?;
     // Stdout stays the terminal's: the host command prints one fixed line, and the one-use link never passes
     // through this process.
