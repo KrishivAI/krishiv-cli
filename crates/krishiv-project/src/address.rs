@@ -22,16 +22,26 @@ pub enum Kind {
     Job,
     /// A reference to a secret by name; never its value: `secret/S3_EXPORT_ROLE`.
     Secret,
+    /// A saved query with its parameters: `saved_query/revenue_by_day`.
+    SavedQuery,
+    /// A dashboard of panels over saved queries: `dashboard/sales`.
+    Dashboard,
+    /// An alert on a saved query's result: `alert/no_orders`.
+    Alert,
 }
 
 impl Kind {
-    /// Every kind, in the order a deploy creates them (a job needs its compute, a table its schema).
-    pub const ALL: [Self; 5] = [
+    /// Every kind, in the order a deploy creates them (a job needs its compute, a table its schema, a
+    /// dashboard and an alert their saved queries; an alert can name a dashboard's panel).
+    pub const ALL: [Self; 8] = [
         Self::Secret,
         Self::Schema,
         Self::Table,
         Self::Compute,
         Self::Job,
+        Self::SavedQuery,
+        Self::Dashboard,
+        Self::Alert,
     ];
 
     /// The word used in addresses.
@@ -43,18 +53,19 @@ impl Kind {
             Self::Compute => "compute",
             Self::Job => "job",
             Self::Secret => "secret",
+            Self::SavedQuery => "saved_query",
+            Self::Dashboard => "dashboard",
+            Self::Alert => "alert",
         }
     }
 
     /// Kinds a later version adds: named so the error can say "not in this version" instead of "unknown".
-    const LATER: [&'static str; 8] = [
+    const LATER: [&'static str; 6] = [
         "catalog",
         "view",
         "volume",
         "function",
         "pipeline",
-        "alert",
-        "dashboard",
         "connection",
     ];
 }
@@ -115,6 +126,9 @@ impl FromStr for Address {
             "compute" => Kind::Compute,
             "job" => Kind::Job,
             "secret" => Kind::Secret,
+            "saved_query" => Kind::SavedQuery,
+            "dashboard" => Kind::Dashboard,
+            "alert" => Kind::Alert,
             k if Kind::LATER.contains(&k) => {
                 return Err(bad(&format!("`{k}` is not in this version of the format")));
             }
@@ -137,6 +151,9 @@ mod tests {
             "job/daily_revenue",
             "table/workspace.${schema}.orders",
             "compute/etl-small",
+            "saved_query/revenue",
+            "dashboard/sales",
+            "alert/no_orders",
         ] {
             let a: Address = text.parse().unwrap_or_else(|e| unreachable!("{e}"));
             assert_eq!(a.to_string(), text);
@@ -173,5 +190,7 @@ mod tests {
         assert!(pos(Kind::Schema) < pos(Kind::Table));
         assert!(pos(Kind::Compute) < pos(Kind::Job));
         assert!(pos(Kind::Secret) < pos(Kind::Job));
+        assert!(pos(Kind::SavedQuery) < pos(Kind::Dashboard));
+        assert!(pos(Kind::Dashboard) < pos(Kind::Alert));
     }
 }

@@ -10,12 +10,13 @@
 //! | `table` | `{"protect", "columns": [{"name", "type"}]}`, without `columns` when the project names no file |
 //! | `compute` | `{"size", "idle_stop_seconds"}`, without the second when it is not set |
 //! | `job` | the platform's job definition: `tasks` with `statements` or `file`, `triggers` and `compute` |
+//! | `saved_query`, `dashboard`, `alert` | the platform's document, as the project writes it |
 
 use std::collections::{BTreeMap, BTreeSet};
 
 use serde_json::{Value, json};
 
-use crate::manifest::{Job, Project, Resource, Target, Task, TaskRun, Trigger};
+use crate::manifest::{Document, Job, Project, Resource, Target, Task, TaskRun, Trigger};
 use crate::{Address, Kind, ProjectError};
 
 /// The zone of a `cron` without `tz`.
@@ -49,16 +50,11 @@ pub(crate) fn resolve(
     let mut names = Names {
         params,
         suffix,
-        schemas: BTreeSet::new(),
-        computes: BTreeSet::new(),
+        declared: BTreeSet::new(),
     };
     for address in project.resources.keys() {
         let name = names.fill(address, address.name())?;
-        match address.kind() {
-            Kind::Schema => names.schemas.insert(name),
-            Kind::Compute => names.computes.insert(name),
-            _ => continue,
-        };
+        names.declared.insert((address.kind(), name));
     }
     let mut seen = BTreeSet::new();
     let mut resources = Vec::new();
@@ -91,6 +87,7 @@ pub(crate) fn resolve(
                 spec
             }
             Resource::Job(job) => names.job(address, job, files)?,
+            Resource::Document(document) => names.document(address, document)?,
         };
         resources.push(json!({"address": name, "spec": spec}));
     }
@@ -101,9 +98,8 @@ pub(crate) fn resolve(
 struct Names<'a> {
     params: &'a BTreeMap<&'a str, &'a str>,
     suffix: Option<&'a str>,
-    /// The declared schemas and computes, filled in and without the suffix.
-    schemas: BTreeSet<String>,
-    computes: BTreeSet<String>,
+    /// The declared resources, filled in and without the suffix.
+    declared: BTreeSet<(Kind, String)>,
 }
 
 impl Names<'_> {
@@ -121,6 +117,82 @@ impl Names<'_> {
         }
     }
 
+    fn declares(&self, kind: Kind, name: &str) -> bool {
+        self.declared.contains(&(kind, name.to_owned()))
+    }
+
+    /// What a resource calls another one: the caller's own when the project declares it, else the name as it is.
+    fn reference(&self, kind: Kind, name: &str) -> String {
+        if self.declares(kind, name) {
+            self.own(name)
+        } else {
+            name.to_owned()
+        }
+    }
+
+    /// Refuses SQL that names a declared schema where the caller has their own; `why` ends the sentence.
+    fn check_sql<'s>(
+        &self,
+        address: &Address,
+        sql: impl Iterator<Item = &'s str> + Clone,
+        why: &str,
+    ) -> Result<(), String> {
+        if self.suffix.is_none() {
+            return Ok(());
+        }
+        let shared = self
+            .declared
+            .iter()
+            .find(|(kind, name)| *kind == Kind::Schema && sql.clone().any(|sql| names(sql, name)));
+        match shared {
+            None => Ok(()),
+            Some((_, schema)) => Err(format!(
+                "{address} would use `{schema}`, which is not your own: with `isolate: per-user` the schema is \
+                 `{}`, and {why} cannot name it in this version",
+                self.own(schema)
+            )),
+        }
+    }
+
+    /// The document of a saved query, dashboard or alert. What it names gets the name it has on the target.
+    fn document(&self, address: &Address, document: &Document) -> Result<Value, ProjectError> {
+        let mut spec = crate::document::value(&document.0, &|text| self.fill(address, text))?;
+        let mut rename = |pointer: &str, kind| {
+            if let Some(Value::String(name)) = spec.pointer_mut(pointer) {
+                *name = self.reference(kind, name);
+            }
+        };
+        rename("/compute", Kind::Compute);
+        rename("/saved_query", Kind::SavedQuery);
+        rename("/panel/dashboard", Kind::Dashboard);
+        for variable in items(&mut spec, "variables") {
+            if let Some(Value::String(name)) = variable.pointer_mut("/kind/saved_query") {
+                *name = self.reference(Kind::SavedQuery, name);
+            }
+        }
+        for panel in items(&mut spec, "panels") {
+            if panel.pointer("/source/type") != Some(&json!("saved_query")) {
+                continue;
+            }
+            if let Some(Value::String(name)) = panel.pointer_mut("/source/name") {
+                *name = self.reference(Kind::SavedQuery, name);
+            }
+        }
+        let own = spec.get("sql").into_iter();
+        let panels = spec.get("panels").and_then(Value::as_array);
+        let panels = panels
+            .into_iter()
+            .flatten()
+            .filter_map(|panel| panel.pointer("/source/sql"));
+        self.check_sql(
+            address,
+            own.chain(panels).filter_map(Value::as_str),
+            "its SQL",
+        )
+        .map_err(ProjectError::Usage)?;
+        Ok(spec)
+    }
+
     /// A table gets the suffix in its schema. One in a schema that is not declared stays as it is; the platform
     /// refuses it in a per-person target.
     fn of(&self, address: &Address) -> Result<String, ProjectError> {
@@ -129,7 +201,7 @@ impl Names<'_> {
             return Ok(self.own(&name));
         }
         Ok(match name.rsplit_once('.') {
-            Some((schema, table)) if self.schemas.contains(schema) => {
+            Some((schema, table)) if self.declares(Kind::Schema, schema) => {
                 format!("{}.{table}", self.own(schema))
             }
             _ => name,
@@ -143,11 +215,7 @@ impl Names<'_> {
         files: &BTreeMap<String, Vec<u8>>,
     ) -> Result<Value, ProjectError> {
         let compute = self.fill(address, &job.compute)?;
-        let compute = if self.computes.contains(&compute) {
-            self.own(&compute)
-        } else {
-            compute
-        };
+        let compute = self.reference(Kind::Compute, &compute);
         let triggers = match &job.trigger {
             None => json!([]),
             Some(Trigger::Cron { expr, tz }) => json!([{
@@ -186,17 +254,8 @@ impl Names<'_> {
                 if statements.is_empty() {
                     return Err(invalid("has no statement".to_owned()));
                 }
-                let shared = self
-                    .schemas
-                    .iter()
-                    .find(|schema| statements.iter().any(|sql| names(sql, schema)));
-                if let (Some(_), Some(schema)) = (self.suffix, shared) {
-                    return Err(invalid(format!(
-                        "{address} would use `{schema}`, which is not your own: with `isolate: per-user` the \
-                         schema is `{}`, and a SQL file cannot name it in this version",
-                        self.own(schema)
-                    )));
-                }
+                self.check_sql(address, statements.iter().map(String::as_str), "a SQL file")
+                    .map_err(invalid)?;
                 ("sql", "statements", json!(statements))
             }
         };
@@ -204,6 +263,12 @@ impl Names<'_> {
         doc[field] = value;
         Ok(doc)
     }
+}
+
+/// The entries of the list `key` of `doc`; none when it is something else, which the platform refuses.
+fn items<'a>(doc: &'a mut Value, key: &str) -> impl Iterator<Item = &'a mut Value> + use<'a> {
+    let list = doc.get_mut(key).and_then(Value::as_array_mut);
+    list.into_iter().flatten()
 }
 
 /// Whether `sql` holds the name `schema`, in any case and with or without backticks.
@@ -375,6 +440,109 @@ resources:
             refused.starts_with("other.sql: job/j would use"),
             "{refused}"
         );
+        Ok(())
+    }
+
+    const DOCUMENTS: &str = "\
+format: 1
+project: p
+params:
+  every: { type: integer, default: 5 }
+targets:
+  prod: { platform: https://a, workspace: w }
+resources:
+  schema/workspace.sales: {}
+  compute/c: { size: small }
+  saved_query/late:
+    version: 1
+    sql: SELECT * FROM workspace.crm.t
+    compute: c
+  dashboard/sales:
+    compute: shared_one
+    variables:
+      - { name: day, kind: { type: query, saved_query: late } }
+      - { name: shop, kind: { type: query, saved_query: theirs } }
+      - { name: free, kind: { type: text } }
+    panels:
+      - { id: p1, source: { type: saved_query, name: late } }
+      - { id: p2, source: { type: saved_query, name: theirs } }
+      - { id: p3, source: { type: sql, sql: SELECT 1 } }
+      - { id: p4, source: { type: none } }
+  alert/late:
+    title: \"${every}\"
+    saved_query: late
+    every_minutes: ${every}
+    panel: { dashboard: sales, panel: p1 }
+";
+
+    fn documents(
+        yaml: &str,
+        suffix: Option<&str>,
+    ) -> Result<BTreeMap<String, Value>, ProjectError> {
+        let project = Project::parse(yaml)?;
+        let params = BTreeMap::from([("every", "15")]);
+        let target = &project.targets["prod"];
+        let all = resolve(&project, target, &params, suffix, &BTreeMap::new())?;
+        Ok(all
+            .into_iter()
+            .filter_map(|r| Some((r["address"].as_str()?.to_owned(), r["spec"].clone())))
+            .collect())
+    }
+
+    #[test]
+    fn a_document_is_sent_as_it_is_written() -> Result<(), ProjectError> {
+        let all = documents(DOCUMENTS, None)?;
+        assert_eq!(
+            all["saved_query/late"],
+            json!({"version": 1, "sql": "SELECT * FROM workspace.crm.t", "compute": "c"})
+        );
+        // Quoted, the parameter is text; unquoted it is the number it looks like.
+        assert_eq!(
+            all["alert/late"],
+            json!({"title": "15", "saved_query": "late", "every_minutes": 15,
+                   "panel": {"dashboard": "sales", "panel": "p1"}})
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn a_per_person_document_names_the_persons_own_objects() -> Result<(), ProjectError> {
+        let all = documents(DOCUMENTS, Some("ana"))?;
+        assert_eq!(all["saved_query/late_ana"]["compute"], "c_ana");
+        let dashboard = &all["dashboard/sales_ana"];
+        // What the project does not declare is the workspace's and keeps its name.
+        assert_eq!(dashboard["compute"], "shared_one");
+        assert_eq!(dashboard["variables"][0]["kind"]["saved_query"], "late_ana");
+        assert_eq!(dashboard["variables"][1]["kind"]["saved_query"], "theirs");
+        assert_eq!(dashboard["panels"][0]["source"]["name"], "late_ana");
+        assert_eq!(dashboard["panels"][1]["source"]["name"], "theirs");
+        let alert = &all["alert/late_ana"];
+        assert_eq!(alert["saved_query"], "late_ana");
+        assert_eq!(
+            alert["panel"],
+            json!({"dashboard": "sales_ana", "panel": "p1"})
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn a_per_person_document_cannot_read_the_shared_schema() -> Result<(), ProjectError> {
+        for (from, to, address) in [
+            ("workspace.crm.t", "workspace.Sales.t", "saved_query/late"),
+            (
+                "sql: SELECT 1 }",
+                "sql: SELECT 1 FROM workspace.sales.t }",
+                "dashboard/sales",
+            ),
+        ] {
+            let yaml = DOCUMENTS.replace(from, to);
+            documents(&yaml, None)?;
+            let refused = documents(&yaml, Some("ana")).err().map(|e| e.to_string());
+            let refused = refused.unwrap_or_default();
+            let start = format!("{address} would use `workspace.sales`");
+            assert!(refused.contains(&start), "{refused}");
+            assert!(refused.contains("its SQL cannot name it"), "{refused}");
+        }
         Ok(())
     }
 

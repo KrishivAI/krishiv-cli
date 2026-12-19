@@ -154,7 +154,14 @@ pub enum Resource {
     Job(Job),
     /// `secret/...`: a name only.
     Secret,
+    /// `saved_query/...`, `dashboard/...` or `alert/...`.
+    Document(Document),
 }
+
+/// A saved query, a dashboard or an alert as the project declares it. The platform defines and checks its fields;
+/// this crate reads only those that name another resource or hold SQL.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Document(pub(crate) crate::yaml::Node);
 
 /// A job.
 #[derive(Debug, Clone, PartialEq, Eq)]

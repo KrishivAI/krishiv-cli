@@ -9,7 +9,7 @@ use std::fmt::Display;
 use std::path::{Component, Path};
 
 use crate::manifest::{
-    Isolation, Job, Param, ParamKind, Project, Resource, Target, Task, TaskRun, Trigger,
+    Document, Isolation, Job, Param, ParamKind, Project, Resource, Target, Task, TaskRun, Trigger,
 };
 use crate::yaml::{Entry, Fault, Node, Value};
 use crate::{Address, FORMAT_VERSION, Kind, PROJECT_FILE, ProjectError};
@@ -405,6 +405,15 @@ fn set_field(mut node: &mut Node, key: &str, path: &str, value: &Node) -> Read<(
 
 fn resource(kind: Kind, entry: Entry) -> Read<Resource> {
     let what = entry.key;
+    if matches!(kind, Kind::SavedQuery | Kind::Dashboard | Kind::Alert) {
+        return match entry.value.value {
+            Value::Map(_) => Ok(Resource::Document(Document(entry.value))),
+            _ => Err(Fault::new(
+                entry.value.line,
+                format!("{what}: expected `field: value` pairs"),
+            )),
+        };
+    }
     let mut f = Fields::of(entry.value, &what)?;
     let read = match kind {
         Kind::Schema => Resource::Schema,
@@ -420,7 +429,10 @@ fn resource(kind: Kind, entry: Entry) -> Read<Resource> {
             }
         }
         Kind::Secret => Resource::Secret,
-        Kind::Job => return job(f).map(Resource::Job),
+        // The documents were read above.
+        Kind::Job | Kind::SavedQuery | Kind::Dashboard | Kind::Alert => {
+            return job(f).map(Resource::Job);
+        }
     };
     f.finish(&LATER_RESOURCE)?;
     Ok(read)
@@ -1004,6 +1016,16 @@ mod tests {
                  resources:\n  job/j:\n    compute: c\n    tasks: { a: { sql: a.sql } }",
                 4,
                 "`retries` is at most 10",
+            ),
+            (
+                "resources:\n  alert/late: [1]",
+                4,
+                "alert/late: expected `field: value` pairs",
+            ),
+            (
+                "resources:\n  dashboard/sales:",
+                4,
+                "dashboard/sales: expected `field: value` pairs",
             ),
         ] {
             let e = fault(&format!("format: 1\nproject: p\n{body}\n"));
