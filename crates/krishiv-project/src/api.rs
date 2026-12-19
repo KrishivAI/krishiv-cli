@@ -5,6 +5,7 @@
 //! |---|---|
 //! | `PUT /api/v1/w/{ws}/projects/{project}/bundles/{version}` | Uploads a bundle (a tar of `krishiv.yaml` and the files it names). Content-addressed, so a repeat is a no-op |
 //! | `POST /api/v1/w/{ws}/projects:suffix` | `{"suffix"}`: what the caller's own names end in, for a target with `isolate: per-user` |
+//! | `GET /api/v1/w/{ws}/{saved-queries,dashboards,alerts}/{name}/export` | `{"address", "spec"}`: the object as a project declares it |
 //! | `POST /api/v1/w/{ws}/projects/{project}/targets/{target}/deployments:plan` | Makes a [`Plan`](crate::plan::Plan) of a project's resources, or of going back to an earlier deployment, against what the target runs |
 //! | `POST /api/v1/w/{ws}/projects/{project}/targets/{target}/deployments` | Applies the stored plan `plan`; 409 when the target or an object moved since (`deploy` and `rollback` exit 6) |
 //! | `GET /api/v1/w/{ws}/projects/{project}/targets/{target}/deployments` | The target's deployments, newest first |
@@ -21,6 +22,7 @@
 use serde_json::{Value, json};
 
 use crate::plan::Version;
+use crate::{Address, Kind};
 
 /// The error class of a plan request whose bundle the platform no longer has: upload it again.
 pub const BUNDLE_GONE: &str = "KRISHIV_PROJECT_BUNDLE_GONE";
@@ -45,6 +47,19 @@ pub fn bundle_path(workspace: &str, project: &str, version: &Version) -> String 
 #[must_use]
 pub fn suffix_path(workspace: &str) -> String {
     format!("/api/v1/w/{workspace}/projects:suffix")
+}
+
+/// The path that answers `address` as a project declares it; `None` for a kind the platform does not export.
+#[must_use]
+pub fn export_path(workspace: &str, address: &Address) -> Option<String> {
+    let collection = match address.kind() {
+        Kind::SavedQuery => "saved-queries",
+        Kind::Dashboard => "dashboards",
+        Kind::Alert => "alerts",
+        Kind::Schema | Kind::Table | Kind::Compute | Kind::Job | Kind::Secret => return None,
+    };
+    let name = address.name();
+    Some(format!("/api/v1/w/{workspace}/{collection}/{name}/export"))
 }
 
 /// The body of `deployments:plan`.

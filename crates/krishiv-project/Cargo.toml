@@ -1,6 +1,6 @@
 [package]
 name = "krishiv-project"
-description = "Projects as code for Krishiv: the krishiv.yaml model, plans and the init, dev, plan, deploy and rollback commands"
+description = "Projects as code for Krishiv: the krishiv.yaml model, plans and the init, dev, plan, deploy, rollback, export and import commands"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -24,7 +24,7 @@ tempfile.workspace = true
 
 [features]
 default = ["commands"]
-# The command library (`init`, `dev`, `plan`, `deploy`, `rollback` and their flags) for a binary built with clap.
+# The command library (`init`, `dev`, `plan`, `deploy`, `rollback`, `export`, `import` and their flags) for a binary built with clap.
 commands = ["dep:aws-lc-rs", "dep:clap", "dep:krishiv-client", "dep:serde_json"]
 
 # The journey goes through the commands.

@@ -1,12 +1,13 @@
 // SPDX-License-Identifier: Apache-2.0
 //! Projects as code for Krishiv.
 //!
-//! A project is a folder with a `krishiv.yaml` that declares resources (schemas, tables, computes, jobs) and the
-//! targets they deploy to. This crate holds the project model, the plan a target is changed by, the shapes of the
-//! platform's deployment API and the commands `krishiv init`, `dev`, `plan -t`, `deploy -t` and `rollback`.
+//! A project is a folder with a `krishiv.yaml` that declares resources (schemas, tables, computes, jobs, saved
+//! queries, dashboards, alerts) and the targets they deploy to. This crate holds the project model, the plan a target is changed by, the shapes of the
+//! platform's deployment API and the commands `krishiv init`, `dev`, `plan -t`, `deploy -t`, `rollback`,
+//! `export` and `import`.
 //!
 //! **Draft.** The types are the proposed shapes. `dev` runs SQL tasks on local data only, and no platform serves the
-//! deployment routes yet: `plan`, `deploy` and `rollback` are tested against a fake in `tests/journey.rs`.
+//! deployment routes yet: `plan`, `deploy`, `rollback`, `export` and `import` are tested against a fake in `tests/journey.rs`.
 
 pub mod address;
 pub mod api;
@@ -16,7 +17,11 @@ mod bundle;
 mod deploy;
 #[cfg(feature = "commands")]
 mod dev;
+#[cfg(feature = "commands")]
+mod document;
 pub mod error;
+#[cfg(feature = "commands")]
+mod export;
 pub mod local;
 pub mod manifest;
 pub mod plan;

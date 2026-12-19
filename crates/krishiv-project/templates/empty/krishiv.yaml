@@ -5,5 +5,5 @@ project: {{project}}
 targets:
   staging: { platform: https://krishiv.example.com, workspace: staging, default: true }
 
-# What the project owns: schema/, table/, compute/, job/ and secret/ entries.
+# What the project owns: schema/, table/, compute/, job/, secret/, saved_query/, dashboard/ and alert/ entries.
 resources: {}

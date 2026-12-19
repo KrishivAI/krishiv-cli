@@ -12,8 +12,8 @@ use std::rc::Rc;
 
 use krishiv_client::session::{Answer, Body, Error};
 use krishiv_project::commands::{
-    DeployArgs, DevArgs, InitArgs, PlanArgs, RollbackArgs, run_deploy_on, run_dev, run_init,
-    run_plan_on, run_rollback_on,
+    DeployArgs, DevArgs, ExportArgs, ImportArgs, InitArgs, PlanArgs, RollbackArgs, run_deploy_on,
+    run_dev, run_export_on, run_import_on, run_init, run_plan_on, run_rollback_on,
 };
 use krishiv_project::local::{LocalData, LocalEngine, TaskOutput};
 use krishiv_project::manifest::{Project, Resource};
@@ -1345,4 +1345,149 @@ fn step_7_rollback_without_a_default_prints_the_choices() {
     assert_eq!((ran.code, ran.out.as_str()), (5, ""));
     let end = "name one\n  d1  version aaaaaaaaaaaa  ana@example.com\n  d0  version cccccccccccc\n";
     assert!(ran.err.ends_with(end), "{}", ran.err);
+}
+
+#[derive(clap::Parser)]
+enum ObjectCli {
+    Export(ExportArgs),
+    Import(ImportArgs),
+}
+
+/// Runs `krishiv export` or `import` with these words; the exit code, what it printed and, of `import`, the error.
+fn object(root: &Path, platform: &FakePlatform, words: &[&str]) -> (i32, String, String) {
+    let cli = <ObjectCli as clap::Parser>::try_parse_from([&["krishiv"], words].concat())
+        .unwrap_or_else(|e| unreachable!("{e}"));
+    let (mut out, mut err) = (Vec::new(), Vec::new());
+    let mut connect = |url: &str| {
+        assert_eq!(url, "https://krishiv.example.com");
+        Ok(Box::new(platform.clone()) as Box<dyn Platform>)
+    };
+    let code = match &cli {
+        ObjectCli::Export(args) => run_export_on(args, root, &mut connect, &mut out),
+        ObjectCli::Import(args) => run_import_on(args, root, &mut connect, &mut out, &mut err),
+    };
+    let text = |bytes: Vec<u8>| String::from_utf8_lossy(&bytes).into_owned();
+    (code, text(out), text(err))
+}
+
+fn late_orders() -> Value {
+    json!({
+        "version": 1, "title": "Late: orders", "saved_query": "late",
+        "parameters": {"days": "3"}, "condition": {"type": "any_rows"},
+        "every_minutes": 15, "for_seconds": 0, "on_no_data": "ok", "destinations": [],
+    })
+}
+
+fn manifest(root: &Path) -> String {
+    std::fs::read_to_string(root.join("krishiv.yaml")).unwrap_or_else(|e| unreachable!("{e}"))
+}
+
+#[test]
+fn export_prints_the_object_and_changes_nothing() {
+    let root = project();
+    let before = manifest(root.path());
+    let platform = FakePlatform::new(first_plan);
+    let exported = json!({"address": "alert/late", "spec": late_orders()});
+    reply(
+        &platform,
+        [(200, exported.clone()), (200, exported.clone())],
+    );
+
+    let (code, yaml, _) = object(root.path(), &platform, &["export", "alert/late"]);
+    assert_eq!(code, 0);
+    let start = "resources:\n  alert/late:\n    version: 1\n    title: \"Late: orders\"\n";
+    assert!(yaml.starts_with(start), "{yaml}");
+    let words = ["export", "alert/late", "--json", "-t", "staging"];
+    let (code, out, _) = object(root.path(), &platform, &words);
+    assert_eq!(code, 0);
+    assert_eq!(serde_json::from_str::<Value>(&out).ok(), Some(exported));
+
+    let asked = "GET /api/v1/w/staging/alerts/late/export";
+    let lines: Vec<_> = sent(&platform).into_iter().map(|(line, _)| line).collect();
+    assert_eq!(lines, [asked, asked]);
+    assert_eq!(manifest(root.path()), before);
+}
+
+/// What an import writes is what the next plan sends, so a deploy of it changes nothing.
+#[test]
+fn an_imported_object_is_planned_as_it_was_exported() {
+    for template in ["jobs", "empty"] {
+        let root = temp();
+        assert_eq!(init(template, root.path(), Some("p")), 0);
+        let before = manifest(root.path());
+        let platform = FakePlatform::new(first_plan);
+        let exported = json!({"address": "alert/late", "spec": late_orders()});
+        reply(&platform, [(200, exported.clone())]);
+
+        let (code, out, err) = object(root.path(), &platform, &["import", "alert/late"]);
+        assert_eq!((code, err.as_str()), (0, ""), "{template}");
+        assert!(
+            out.starts_with("Added alert/late to krishiv.yaml."),
+            "{out}"
+        );
+        let kept = before.trim_end().trim_end_matches(" {}");
+        assert!(manifest(root.path()).starts_with(kept), "{template}");
+
+        plan(root.path(), &platform, &[]);
+        let seen = platform.seen.borrow();
+        let planned = seen.iter().find(|(line, _)| line.ends_with(":plan"));
+        let (_, body) = planned.unwrap_or_else(|| unreachable!("no plan: {seen:?}"));
+        let resources = body["resources"].as_array();
+        assert!(
+            resources.is_some_and(|all| all.contains(&exported)),
+            "{body}"
+        );
+    }
+}
+
+#[test]
+fn import_refuses_without_touching_the_file() {
+    let root = project();
+    let before = manifest(root.path());
+    let platform = FakePlatform::new(first_plan);
+    // Refused before the platform is asked.
+    for (address, why) in [
+        ("job/daily_revenue", "is already in krishiv.yaml"),
+        ("job/other", "only a `saved_query`"),
+        ("alert/../x", "alert/../x"),
+        ("alert/Late", "lower-case letters"),
+    ] {
+        let (code, out, err) = object(root.path(), &platform, &["import", address]);
+        assert_eq!((code, out.as_str()), (2, ""), "{address}: {err}");
+        assert!(err.contains(why), "{address}: {err}");
+    }
+    assert!(sent(&platform).is_empty());
+
+    let other = json!({"address": "alert/early", "spec": late_orders()});
+    let no = json!({"error": {"message": "no"}});
+    for (status, answer, expected) in [
+        (404, no.clone(), 5),
+        (403, no, 4),
+        (200, other, 1),
+        (200, json!({"address": "alert/late"}), 1),
+        (
+            200,
+            json!({"address": "alert/late", "spec": {"title": "${x}"}}),
+            1,
+        ),
+    ] {
+        reply(&platform, [(status, answer.clone())]);
+        let (code, out, err) = object(root.path(), &platform, &["import", "alert/late"]);
+        assert_eq!((code, out.as_str()), (expected, ""), "{answer}: {err}");
+    }
+    assert_eq!(manifest(root.path()), before);
+}
+
+#[test]
+fn import_refuses_a_target_with_names_per_person() {
+    let root = project();
+    let staging = "workspace: staging, default: true";
+    let text = manifest(root.path()).replace(staging, &format!("{staging}, isolate: per-user"));
+    write(root.path(), "krishiv.yaml", &text);
+    let platform = FakePlatform::new(first_plan);
+    let (code, _, err) = object(root.path(), &platform, &["import", "alert/late"]);
+    assert_eq!(code, 2, "{err}");
+    assert!(err.contains("`isolate: per-user`"), "{err}");
+    assert!(sent(&platform).is_empty());
+    assert_eq!(manifest(root.path()), text);
 }
