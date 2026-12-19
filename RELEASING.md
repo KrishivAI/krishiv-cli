@@ -12,7 +12,7 @@ the workflow takes over from 0.1.1 on.
 1. **Upload 0.1.0 by hand**, from the merged commit of the default branch, with your own crates.io token:
 
    ```sh
-   git switch --detach origin/p1/cli-skeleton   # the commit that holds 0.1.0
+   git switch --detach origin/main   # the merged commit to release as 0.1.0
    cargo publish --dry-run -p krishiv-client --locked
    cargo publish -p krishiv-client --locked
    ```
@@ -40,7 +40,7 @@ the workflow takes over from 0.1.1 on.
 
    ```sh
    git fetch origin
-   git tag -s vX.Y.Z origin/p1/cli-skeleton -m "krishiv-client X.Y.Z"
+   git tag -s vX.Y.Z origin/main -m "krishiv-client X.Y.Z"
    git push origin vX.Y.Z
    ```
 
@@ -59,3 +59,13 @@ the workflow takes over from 0.1.1 on.
 
 **After a version is uploaded,** it cannot be replaced. A broken version is yanked (`cargo yank --version X.Y.Z
 krishiv-client`) and fixed in the next version.
+
+## krishiv-project
+
+`krishiv-project` is not released yet: its `Cargo.toml` has `publish = false` until the project commands work
+against a running platform. The `release` workflow uploads `krishiv-client` only. Before the first release of
+`krishiv-project`:
+
+1. Remove `publish = false`, and give the crate a `README.md` and a `LICENSE`.
+2. Release `krishiv-client` first: `krishiv-project` depends on it.
+3. Upload its first version by hand, then add it as a trusted publisher and as a step of the workflow.
