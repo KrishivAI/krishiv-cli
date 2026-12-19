@@ -1,8 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0
-//! `krishiv platform init | status | start | stop`: a platform installed on this machine by its installer
+//! `krishiv platform setup | init | status | start | stop`: a platform installed on this machine by its installer
 //! (`install.sh`, compose or single-binary form). The installer writes the installation's own host command,
-//! `<dir>/krishiv`, next to `.install.json`; these commands call it, so they carry no platform code and stay in
-//! step with the installed release. `--print` prints the command instead of running it.
+//! `<dir>/bin/krishiv-host` (`<dir>/krishiv` before platform 0.2), next to `.install.json`; these commands call it, so they carry no platform code and stay in
+//! step with the installed release. `--print` prints the command instead of running it. `setup` is the one that runs
+//! the installer itself ([`setup`](self::setup) module).
 
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -12,11 +13,15 @@ use serde_json::Value;
 
 use crate::api::{self, EXIT_FAILED, PlatformError};
 
+mod setup;
+
+pub use setup::SetupArgs;
+
 /// `krishiv platform`.
 #[derive(Debug, clap::Args)]
 pub struct PlatformArgs {
     /// The installation's folder. Default `KRISHIV_PLATFORM_DIR`, else `~/krishiv` (the installer's default).
-    /// On Unix the folder and its host command `<dir>/krishiv` must belong to you or to root and be writable
+    /// On Unix the folder and its host command (`<dir>/bin/krishiv-host`, or `<dir>/krishiv`) must belong to you or to root and be writable
     /// by no one else, or nothing runs.
     #[arg(long, value_name = "DIR", global = true)]
     pub(crate) dir: Option<PathBuf>,
@@ -30,11 +35,15 @@ pub struct PlatformArgs {
     pub(crate) command: PlatformCommand,
 }
 
-/// A `krishiv platform` command. Each runs the installation's host command `<dir>/krishiv`; its exit code is
+/// A `krishiv platform` command. Each but `setup` runs the installation's host command; its exit code is
 /// this command's when it is 0 or 1, and any other code is reported and ends with 1 (130 after Ctrl-C).
 #[derive(Debug, clap::Subcommand)]
 pub enum PlatformCommand {
-    /// First-run setup: `<dir>/krishiv admin init`, which prints a one-use setup link for the first admin.
+    /// Install a platform release: download its `install.sh`, check the SHA-256 against the release's
+    /// `SHA256SUMS`, and run it. The exit code is the installer's (0 done or already installed, 1 failed,
+    /// 2 something is missing, 3 an install exists, 64 usage).
+    Setup(SetupArgs),
+    /// First-run setup: the host command's `admin init`, which prints a one-use setup link for the first admin.
     Init(InitArgs),
     /// Whether the platform is ready, its version and addresses.
     Status,
@@ -44,7 +53,7 @@ pub enum PlatformCommand {
     Stop,
 }
 
-/// `krishiv platform init`'s flags, passed to `<dir>/krishiv admin init` as given.
+/// `krishiv platform init`'s flags, passed to the host command's `admin init` as given.
 #[derive(Debug, clap::Args)]
 pub struct InitArgs {
     /// A new setup link when setup was started and the link is lost.
@@ -106,6 +115,17 @@ fn default_dir() -> Option<PathBuf> {
     })
 }
 
+/// The installation's host command: `<dir>/bin/krishiv-host`, else `<dir>/krishiv` (releases before 0.2).
+fn host_command(dir: &Path) -> PathBuf {
+    let host = dir.join("bin").join("krishiv-host");
+    // A link that points nowhere is still this installation's: it is reported, not passed over.
+    if host.symlink_metadata().is_ok() {
+        host
+    } else {
+        dir.join("krishiv")
+    }
+}
+
 /// The exit code a program's status stands for: its code, else 128 + the signal that ended it (Unix).
 fn exit_code(status: std::process::ExitStatus) -> i32 {
     #[cfg(unix)]
@@ -155,9 +175,14 @@ pub(crate) fn platform(
         PlatformError::Usage(format!("cannot make {} absolute: {e}", dir.display()))
     })?;
     let dir = dir.as_path();
+    if let PlatformCommand::Setup(setup_args) = &args.command {
+        return setup::setup(setup_args, dir, args.print, runner, out);
+    }
     let form = read_form(dir)?;
-    let host = dir.join("krishiv");
+    let host = host_command(dir);
     let words: Vec<String> = match &args.command {
+        // Returned above.
+        PlatformCommand::Setup(_) => Vec::new(),
         PlatformCommand::Init(init) => {
             let mut w = vec!["admin".to_owned(), "init".to_owned()];
             if init.recover {
@@ -611,6 +636,25 @@ mod tests {
         std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o770)).unwrap();
         let (result, _, _) = run_with(&args(PlatformCommand::Start), dir.path(), (0, ""));
         assert!(result.is_err());
+    }
+
+    #[test]
+    fn the_host_command_under_bin_is_preferred_to_the_old_one() {
+        let dir = install("compose");
+        let bin = dir.path().join("bin");
+        std::fs::create_dir(&bin).unwrap();
+        let host = bin.join("krishiv-host");
+        std::fs::write(&host, "#!/bin/sh\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            for p in [&bin, &host] {
+                std::fs::set_permissions(p, std::fs::Permissions::from_mode(0o755)).unwrap();
+            }
+        }
+        let (result, calls, _) = run_with(&args(PlatformCommand::Start), dir.path(), (0, ""));
+        assert_eq!(result.unwrap(), 0);
+        assert_eq!(calls[0].0, host);
     }
 
     /// The real process path: a host command that is a shell script.
