@@ -48,6 +48,10 @@ fn datasets_take_the_words_of_open_spark() {
             "CREATE TEMPORARY VIEW a AS SELECT 1",
         ),
         (
+            "CREATE PRIVATE LIVE VIEW a AS SELECT 1",
+            "CREATE TEMPORARY VIEW a AS SELECT 1",
+        ),
+        (
             "CREATE TEMPORARY LIVE VIEW a AS SELECT 1",
             "CREATE TEMPORARY VIEW a AS SELECT 1",
         ),

@@ -490,6 +490,7 @@ impl Statement<'_, '_> {
         }
         if private < kind {
             if dataset == Dataset::View && now.is_some() {
+                // The old spelling becomes `TEMPORARY VIEW`, which only the pipeline sees, private or not.
                 self.cut(private, kind);
             } else if dataset != Dataset::View || self.is(private, "PRIVATE") {
                 self.note(private, kind, Outcome::NotTranslated, PRIVATE_NOTE);

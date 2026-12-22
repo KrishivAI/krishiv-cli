@@ -80,9 +80,29 @@ def by_sql():
 
 #[test]
 fn a_table_that_reads_nothing_known_is_reported() {
-    let python = "import dlt\n@dlt.table\ndef a():\n    return helper.load()\n";
-    assert!(text(python).contains("@dp.materialized_view"));
-    assert_eq!(with(Outcome::NotRecognised, python), ["dlt.table"]);
+    for (import, table) in [
+        ("import dlt", "dlt.table"),
+        ("import dlt as dp", "dp.table"),
+        ("from dlt import table", "table"),
+    ] {
+        let python = format!("{import}\n@{table}\ndef a():\n    return helper.load()\n");
+        assert!(text(&python).contains("\n@dlt.table\n"), "{python}");
+        assert!(!text(&python).contains("import dlt"), "{python}");
+        assert_eq!(with(Outcome::NotRecognised, &python), [table]);
+    }
+}
+
+#[test]
+fn a_table_made_by_a_call_is_not_guessed() {
+    let python = "import dlt\ndlt.table(name='a')(load)\n";
+    assert_eq!(
+        text(python),
+        "from pyspark import pipelines as dp\ndlt.table(name='a')(load)\n"
+    );
+    assert_eq!(
+        with(Outcome::NotRecognised, python),
+        ["dlt.table(name='a')"]
+    );
 }
 
 #[test]

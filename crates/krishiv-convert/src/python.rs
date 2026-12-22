@@ -669,7 +669,22 @@ impl File<'_> {
             return self.read(used, call, stream);
         }
         // A batch table of the older module has another name; in the newer one `table` already means a stream.
-        let streams = !imports.old || function.is_none_or(|f| f.reads == Reads::Stream);
+        let reads = function.map_or(Reads::Unsure, |f| f.reads);
+        if imports.old
+            && matches!(used.api, Api::Table)
+            && matches!(reads, Reads::Nothing | Reads::Unsure)
+        {
+            // Nothing refuses a stream that is read as a batch, so a wrong guess would give other data. The import of
+            // `dlt` is gone, so this name stops the file, also when it was imported under another one.
+            self.edits
+                .replace(self.range(&used.tokens), "dlt.table".to_owned());
+            return self.note(
+                &whole,
+                Outcome::NotRecognised,
+                "left as `dlt.table`, which does not run: what the function reads was not found. Write `table` when it reads a stream and `materialized_view` when it does not, and check the arguments",
+            );
+        }
+        let streams = !imports.old || reads == Reads::Stream;
         let name = used.api.new_name(&used.name, streams).to_owned();
         let module = imports
             .modules
@@ -691,17 +706,6 @@ impl File<'_> {
             }
             Api::Expect { all, action } => {
                 return self.expectation(&whole, call, all, action, function);
-            }
-            Api::Table
-                if imports.old
-                    && function
-                        .is_some_and(|f| matches!(f.reads, Reads::Nothing | Reads::Unsure)) =>
-            {
-                self.note(
-                    &whole,
-                    Outcome::NotRecognised,
-                    "made a materialized view, because no stream was found in the function. If it does read a stream, write `table` instead: until then the pipeline is refused",
-                );
             }
             _ if call.is_none() && !used.decorator => {
                 return self.note(
