@@ -547,7 +547,7 @@ impl File<'_> {
             functions.push(Function {
                 decorators,
                 dataset,
-                streams: self.streams(&body, &bodies, &mut Vec::new()),
+                streams: self.streams(&body, &bodies, uses, &mut Vec::new()),
                 view: used.api == Api::View,
             });
         }
@@ -586,10 +586,21 @@ impl File<'_> {
         &self,
         body: &Range<usize>,
         bodies: &'b BTreeMap<String, Range<usize>>,
+        uses: &[Use],
         seen: &mut Vec<&'b str>,
     ) -> Option<bool> {
         let mut found = None;
         for i in body.clone() {
+            // A read of the module may have been imported under any name.
+            if let Some(Api::Read { stream }) =
+                uses.iter().find(|u| u.tokens.start == i).map(|u| u.api)
+            {
+                if stream {
+                    return Some(true);
+                }
+                found = Some(false);
+                continue;
+            }
             match self.tokens.get(i).map(|t| &t.kind) {
                 Some(Kind::Text { body, .. }) => {
                     if sql::reads_stream(self.source.get(body.clone()).unwrap_or_default()) {
@@ -607,7 +618,7 @@ impl File<'_> {
                             && !seen.contains(&name.as_str())
                         {
                             seen.push(name);
-                            match self.streams(inner, bodies, seen) {
+                            match self.streams(inner, bodies, uses, seen) {
                                 Some(true) => return Some(true),
                                 Some(false) => found = Some(false),
                                 None => {}
@@ -762,6 +773,7 @@ impl File<'_> {
         let mut gone = Vec::new();
         for (index, argument) in arguments.iter().enumerate() {
             let mut name = argument.name.clone();
+            let mut named = false;
             if name.is_empty() {
                 let order: &[&str] = match api {
                     Api::Cdc => &CDC_ORDER,
@@ -777,13 +789,13 @@ impl File<'_> {
                     continue;
                 };
                 name = (*expected).to_owned();
-                if matches!(api, Api::Cdc | Api::Append) {
-                    let start = self.range(&argument.tokens).start;
-                    self.edits.insert(start, format!("{name}="));
-                }
+                named = matches!(api, Api::Cdc | Api::Append);
             }
             if self.parameter(api, &name, argument, dataset.as_deref()) {
                 gone.push(index);
+            } else if named {
+                let start = self.range(&argument.tokens).start;
+                self.edits.insert(start, format!("{name}="));
             }
         }
         let ranges: Vec<_> = arguments.iter().map(|a| self.range(&a.tokens)).collect();

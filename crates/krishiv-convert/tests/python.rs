@@ -121,6 +121,13 @@ fn every_way_to_import_the_module_works() {
         ),
         "from pyspark import pipelines as dp\n@dp.table\ndef a():\n    return spark.readStream.table('b')\n"
     );
+    // A batch read under another name is no stream, and the report is sure of it.
+    let batch = "from dlt import table, read as r\n@table\ndef a():\n    return r('b')\n";
+    assert_eq!(
+        text(batch),
+        "from pyspark import pipelines as dp\n@dp.materialized_view\ndef a():\n    return spark.read.table('b')\n"
+    );
+    assert!(with(Outcome::Different, batch).is_empty());
     for refused in ["from dlt import *\n", "import os, dlt\n"] {
         assert_eq!(text(refused), refused);
         assert_eq!(with(Outcome::NotTranslated, refused).len(), 1);
