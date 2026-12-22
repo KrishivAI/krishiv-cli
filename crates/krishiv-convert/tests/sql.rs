@@ -115,11 +115,7 @@ fn the_old_prefix_goes_only_where_a_table_is_named() {
             .map(|q| format!("CREATE MATERIALIZED VIEW m AS {q}"))
             .into();
         assert_eq!(text(&old), new);
-        assert_eq!(
-            with(Outcome::NotRecognised, &old).len(),
-            usize::from(old.contains(";\r\n")),
-            "{old}"
-        );
+        assert!(with(Outcome::NotRecognised, &old).is_empty(), "{old}");
     }
 }
 
