@@ -1,0 +1,654 @@
+// SPDX-License-Identifier: Apache-2.0
+//! Databricks pipeline SQL to the pipeline SQL of open Spark 4.3.
+//!
+//! The target grammar is `SqlBaseParser.g4` of Spark 4.3.0, and the statements a pipeline file may hold are
+//! those of its `SqlGraphRegistrationContext`. A clause that would change rows or access and has no equal there
+//! stays in the text: Spark then refuses the file.
+
+use std::ops::Range;
+
+use crate::{
+    Check, Converted,
+    edit::Edits,
+    properties::property,
+    report::{Notes, Outcome},
+    sql_lex::{Kind, Token, tokens},
+};
+
+pub(crate) const HISTORY_NOTE: &str = "left as written: Spark 4.3 has this syntax, but Krishiv does not run history tables (SCD type 2) yet. Use type 1, or keep this flow where it is";
+pub(crate) const WARN_NOTE: &str = "moved to a check file. The check runs after the write; as before, the rows stay and the failures are counted";
+pub(crate) const AUTO_LOADER_NOTE: &str = "left as written: Auto Loader has no equal. Read the folder as a file stream (`spark.readStream.format(...).schema(...).load(...)`), with the schema written out";
+pub(crate) const VIEW_CHECK_NOTE: &str =
+    "left as written: a check needs a stored table. Move it to the table that reads this view";
+
+/// What to say of an expectation that drops rows or fails the update.
+pub(crate) fn hard_check_note(action: &str) -> String {
+    format!(
+        "left as written: checks only warn in this version, and a warning in place of `{action}` would let bad rows through. Filter the rows in the query, or accept a warning"
+    )
+}
+
+/// Converts one `.sql` file.
+pub(crate) fn convert(file: &str, source: &str) -> Converted {
+    let mut notes = Notes::new(file);
+    let tokens = match tokens(source) {
+        Ok(tokens) => tokens,
+        Err(line) => {
+            notes.add(
+                line,
+                "the rest of the file",
+                Outcome::NotRecognised,
+                "a quote or comment opens here and does not close; the whole file is left as it was",
+            );
+            return Converted::unchanged(source, notes);
+        }
+    };
+    let mut edits = Edits::default();
+    let mut checks = Vec::new();
+    for statement in tokens.split(|t| t.kind == Kind::Symbol(b';')) {
+        if statement.is_empty() {
+            continue;
+        }
+        Statement {
+            source,
+            tokens: statement,
+            edits: &mut edits,
+            notes: &mut notes,
+            checks: &mut checks,
+        }
+        .convert();
+    }
+    Converted {
+        text: edits.apply(source),
+        entries: notes.finish(),
+        checks,
+    }
+}
+
+/// `sql` without the `LIVE.` prefix of its names, or `None` when it has none (or cannot be read).
+pub(crate) fn without_live(sql: &str) -> Option<String> {
+    let tokens = tokens(sql).ok()?;
+    let mut edits = Edits::default();
+    let found = live_prefixes(sql, &tokens);
+    for range in &found {
+        edits.delete(range.clone());
+    }
+    (!found.is_empty()).then(|| edits.apply(sql))
+}
+
+/// Whether the query reads a stream: `STREAM(t)` or `STREAM t`.
+pub(crate) fn reads_stream(sql: &str) -> bool {
+    tokens(sql).is_ok_and(|tokens| {
+        tokens.windows(2).any(|pair| match pair {
+            [before, stream] => {
+                word(sql, stream, "STREAM") && ["FROM", "JOIN"].iter().any(|w| word(sql, before, w))
+            }
+            _ => false,
+        })
+    })
+}
+
+fn word(source: &str, token: &Token, expected: &str) -> bool {
+    token.kind == Kind::Word
+        && source
+            .get(token.range.clone())
+            .is_some_and(|w| w.eq_ignore_ascii_case(expected))
+}
+
+fn live_prefixes(source: &str, tokens: &[Token]) -> Vec<Range<usize>> {
+    let dot = |t: Option<&Token>| t.is_some_and(|t| t.kind == Kind::Symbol(b'.'));
+    (0..tokens.len())
+        .filter(|&i| word(source, &tokens[i], "LIVE"))
+        .filter(|&i| dot(tokens.get(i + 1)) && !(i > 0 && dot(tokens.get(i - 1))))
+        .filter_map(|i| Some(tokens[i].range.start..tokens.get(i + 2)?.range.start))
+        .collect()
+}
+
+/// The text of a `'...'` or `"..."` token.
+fn unquoted(text: &str) -> &str {
+    text.get(1..text.len().saturating_sub(1))
+        .unwrap_or_default()
+}
+
+/// What a `CREATE` statement makes.
+#[derive(Clone, Copy, PartialEq)]
+enum Dataset {
+    Streaming,
+    Materialized,
+    View,
+}
+
+struct Statement<'a, 'n> {
+    source: &'a str,
+    tokens: &'a [Token],
+    edits: &'a mut Edits,
+    notes: &'a mut Notes<'n>,
+    checks: &'a mut Vec<Check>,
+}
+
+impl Statement<'_, '_> {
+    fn is(&self, at: usize, expected: &str) -> bool {
+        self.tokens
+            .get(at)
+            .is_some_and(|t| word(self.source, t, expected))
+    }
+
+    /// Whether these words stand at `at`.
+    fn are(&self, at: usize, expected: &str) -> bool {
+        expected
+            .split(' ')
+            .enumerate()
+            .all(|(i, w)| self.is(at + i, w))
+    }
+
+    fn symbol(&self, at: usize, symbol: u8) -> bool {
+        self.tokens
+            .get(at)
+            .is_some_and(|t| t.kind == Kind::Symbol(symbol))
+    }
+
+    /// The source range of the tokens `from..to`.
+    fn range(&self, from: usize, to: usize) -> Range<usize> {
+        let start = self
+            .tokens
+            .get(from)
+            .map_or(self.source.len(), |t| t.range.start);
+        let end = to
+            .checked_sub(1)
+            .and_then(|i| self.tokens.get(i))
+            .map_or(start, |t| t.range.end);
+        start..end.max(start)
+    }
+
+    fn text(&self, from: usize, to: usize) -> &str {
+        self.source.get(self.range(from, to)).unwrap_or_default()
+    }
+
+    /// Adds a line on the tokens `from..to`.
+    fn note(&mut self, from: usize, to: usize, outcome: Outcome, note: &str) {
+        let line = self.tokens.get(from).map_or(1, |t| t.line);
+        let construct = shorten(self.text(from, to));
+        self.notes.add(line, construct, outcome, note);
+    }
+
+    /// Deletes the tokens `from..to` and the space up to the next token.
+    fn cut(&mut self, from: usize, to: usize) {
+        let mut range = self.range(from, to);
+        if let Some(next) = self.tokens.get(to) {
+            range.end = next.range.start;
+        }
+        self.edits.delete(range);
+    }
+
+    /// The token after the bracket that closes the one at `open`.
+    fn after_bracket(&self, open: usize) -> usize {
+        let mut depth = 0;
+        for (i, token) in self.tokens.iter().enumerate().skip(open) {
+            match token.kind {
+                Kind::Symbol(b'(') => depth += 1,
+                Kind::Symbol(b')') => {
+                    depth -= 1;
+                    if depth == 0 {
+                        return i + 1;
+                    }
+                }
+                _ => {}
+            }
+        }
+        self.tokens.len()
+    }
+
+    /// The items between the bracket at `open` and its end, as token ranges.
+    fn items(&self, open: usize) -> Vec<Range<usize>> {
+        let close = self.after_bracket(open).saturating_sub(1);
+        let mut items = Vec::new();
+        let (mut start, mut at) = (open + 1, open + 1);
+        while at < close {
+            if self.symbol(at, b'(') {
+                at = self.after_bracket(at);
+            } else if self.symbol(at, b',') {
+                items.push(start..at);
+                at += 1;
+                start = at;
+            } else {
+                at += 1;
+            }
+        }
+        if start < close {
+            items.push(start..close);
+        }
+        items
+    }
+
+    /// The token after a name such as `a.b.c` at `at`.
+    fn after_name(&self, at: usize) -> usize {
+        let mut at = at + 1;
+        while self.symbol(at, b'.') {
+            at += 2;
+        }
+        at.min(self.tokens.len())
+    }
+
+    /// The name at `from..to` without `LIVE.`.
+    fn name(&self, from: usize, to: usize) -> String {
+        let from = if self.is(from, "LIVE") && self.symbol(from + 1, b'.') {
+            from + 2
+        } else {
+            from
+        };
+        self.text(from, to).to_owned()
+    }
+
+    fn convert(&mut self) {
+        let live = live_prefixes(self.source, self.tokens);
+        for range in &live {
+            self.edits.delete(range.clone());
+        }
+        if self.is(0, "CREATE") {
+            self.create();
+        } else if self.are(0, "APPLY CHANGES INTO") {
+            self.apply_changes();
+        } else if self.is(0, "SET") || self.is(0, "USE") {
+            self.note(0, self.tokens.len(), Outcome::Translated, "");
+        } else {
+            self.unsupported();
+        }
+        self.sources();
+    }
+
+    fn unsupported(&mut self) {
+        self.note(
+            0,
+            self.tokens.len(),
+            Outcome::NotTranslated,
+            "left as written: a pipeline's SQL file takes only `SET`, `USE` and `CREATE` of a streaming table, a materialized view, a view or a flow. Run this statement outside the pipeline",
+        );
+    }
+
+    /// Reports functions that read files the Databricks way.
+    fn sources(&mut self) {
+        for i in 0..self.tokens.len() {
+            if ["cloud_files", "read_files"].iter().any(|f| self.is(i, f))
+                && self.symbol(i + 1, b'(')
+            {
+                let end = self.after_bracket(i + 1);
+                self.note(i, end, Outcome::NotTranslated, AUTO_LOADER_NOTE);
+            }
+        }
+    }
+
+    fn create(&mut self) {
+        let mut at = 1;
+        if self.are(at, "OR REFRESH") {
+            self.cut(at, at + 2);
+            at += 2;
+        }
+        let private = at;
+        if self.is(at, "PRIVATE") || self.is(at, "TEMPORARY") {
+            at += 1;
+        }
+        // The older spellings: `STREAMING LIVE TABLE`, `LIVE TABLE`, `LIVE VIEW`.
+        let (dataset, words, now) = if self.are(at, "STREAMING LIVE TABLE") {
+            (Dataset::Streaming, 3, Some("STREAMING TABLE"))
+        } else if self.are(at, "LIVE TABLE") {
+            (Dataset::Materialized, 2, Some("MATERIALIZED VIEW"))
+        } else if self.are(at, "LIVE VIEW") {
+            (Dataset::View, 2, Some("TEMPORARY VIEW"))
+        } else if self.are(at, "STREAMING TABLE") {
+            (Dataset::Streaming, 2, None)
+        } else if self.are(at, "MATERIALIZED VIEW") {
+            (Dataset::Materialized, 2, None)
+        } else if self.is(at, "VIEW") {
+            (Dataset::View, 1, None)
+        } else if at == private && self.is(at, "FLOW") {
+            return self.flow();
+        } else {
+            return self.unsupported();
+        };
+        let kind = at;
+        at += words;
+        if self.are(at, "IF NOT EXISTS") {
+            at += 3;
+        }
+        let after = self.after_name(at);
+        let name = self.name(at, after);
+        self.note(0, after, Outcome::Translated, "");
+        if let Some(now) = now {
+            let range = self.range(kind, kind + words);
+            self.edits.replace(range, now);
+        }
+        if private < kind && (dataset != Dataset::View || now.is_some()) {
+            self.cut(private, kind);
+            if dataset != Dataset::View {
+                self.note(
+                    private,
+                    kind,
+                    Outcome::Different,
+                    "removed: the table is a normal table of the pipeline's schema, and who may read the schema can see it",
+                );
+            }
+        }
+        at = after;
+        if self.symbol(at, b'(') {
+            self.columns(at, &name, dataset);
+            at = self.after_bracket(at);
+        }
+        self.clauses(at);
+    }
+
+    /// The column list: columns, constraints and expectations.
+    fn columns(&mut self, open: usize, dataset_name: &str, dataset: Dataset) {
+        let items = self.items(open);
+        let mut gone = Vec::new();
+        for (index, item) in items.iter().enumerate() {
+            let expects = self.is(item.start, "CONSTRAINT") && self.is(item.start + 2, "EXPECT");
+            if expects {
+                if self.expectation(item, dataset_name, dataset) {
+                    gone.push(index);
+                }
+                continue;
+            }
+            if item.clone().any(|i| self.is(i, "MASK")) {
+                self.note(
+                    item.start,
+                    item.end,
+                    Outcome::NotTranslated,
+                    "left as written: a column mask cannot be declared in a pipeline file. Set it on the table in the catalog before anyone reads the table, then remove the clause",
+                );
+            }
+            let untyped = item.len() == 1 || self.is(item.start + 1, "COMMENT");
+            if untyped && dataset != Dataset::View {
+                self.note(
+                    item.start,
+                    item.end,
+                    Outcome::NotTranslated,
+                    "left as written: a column of this list needs its type (`name TYPE COMMENT '...'`)",
+                );
+            }
+        }
+        if gone.len() == items.len() && !items.is_empty() {
+            let end = self.after_bracket(open);
+            self.cut(open, end);
+            return;
+        }
+        let ranges: Vec<_> = items.iter().map(|i| self.range(i.start, i.end)).collect();
+        for &index in &gone {
+            self.edits.delete_item(&ranges, index, &gone);
+        }
+    }
+
+    /// `CONSTRAINT name EXPECT (condition) [ON VIOLATION ...]`. True when it moved to a check file.
+    fn expectation(&mut self, item: &Range<usize>, dataset_name: &str, dataset: Dataset) -> bool {
+        let open = item.start + 3;
+        let after = self.after_bracket(open).min(item.end);
+        if !self.symbol(open, b'(') {
+            self.note(
+                item.start,
+                item.end,
+                Outcome::NotRecognised,
+                "left as written",
+            );
+            return false;
+        }
+        if after < item.end {
+            let action = if self.are(after, "ON VIOLATION DROP ROW") {
+                "drop the row"
+            } else {
+                "fail the update"
+            };
+            let note = hard_check_note(action);
+            self.note(item.start, item.end, Outcome::NotTranslated, &note);
+            return false;
+        }
+        if dataset == Dataset::View {
+            self.note(
+                item.start,
+                item.end,
+                Outcome::NotTranslated,
+                VIEW_CHECK_NOTE,
+            );
+            return false;
+        }
+        self.note(item.start, item.end, Outcome::Different, WARN_NOTE);
+        let check = Check {
+            dataset: dataset_name.replace('`', ""),
+            name: self
+                .text(item.start + 1, item.start + 2)
+                .trim_matches('`')
+                .to_owned(),
+            expr: self.text(open + 1, after.saturating_sub(1)).to_owned(),
+        };
+        self.checks.push(check);
+        true
+    }
+
+    /// The clauses between the columns and the query, and the start of the query.
+    fn clauses(&mut self, mut at: usize) {
+        while at < self.tokens.len() {
+            if self.is(at, "AS") {
+                return;
+            }
+            at = if self.is(at, "FLOW") {
+                return self.inline_flow(at);
+            } else if self.is(at, "TBLPROPERTIES") && self.symbol(at + 1, b'(') {
+                self.table_properties(at);
+                self.after_bracket(at + 1)
+            } else if self.are(at, "CLUSTER BY AUTO") {
+                self.drop_clause(
+                    at,
+                    at + 3,
+                    "removed: name the columns to cluster by, if queries need it",
+                )
+            } else if self.is(at, "LOCATION") {
+                self.drop_clause(
+                    at,
+                    at + 2,
+                    "removed: the catalog decides where a table is stored",
+                )
+            } else if self.are(at, "REFRESH POLICY") {
+                let end = at + 3 + usize::from(self.is(at + 3, "STRICT"));
+                self.drop_clause(
+                    at,
+                    end,
+                    "removed: the engine chooses between an incremental and a full refresh",
+                )
+            } else if self.are(at, "WITH ROW FILTER") {
+                let end = (at + 3..self.tokens.len())
+                    .find(|&i| self.is(i, "AS") || self.is(i, "FLOW"))
+                    .unwrap_or(self.tokens.len());
+                self.note(
+                    at,
+                    end,
+                    Outcome::NotTranslated,
+                    "left as written: a row filter cannot be declared in a pipeline file. Set it on the table in the catalog before anyone reads the table, then remove the clause",
+                );
+                end
+            } else if self.is(at, "SCHEDULE") || self.are(at, "TRIGGER ON") {
+                self.note(
+                    at,
+                    at + 2,
+                    Outcome::NotTranslated,
+                    "left as written: a schedule belongs to the pipeline, not to one table",
+                );
+                at + 2
+            } else if self.symbol(at, b'(') {
+                self.after_bracket(at)
+            } else {
+                at + 1
+            };
+        }
+    }
+
+    fn drop_clause(&mut self, from: usize, to: usize, note: &str) -> usize {
+        self.note(from, to, Outcome::Different, note);
+        self.cut(from, to);
+        to
+    }
+
+    fn table_properties(&mut self, at: usize) {
+        let items = self.items(at + 1);
+        let mut gone = Vec::new();
+        for (index, item) in items.iter().enumerate() {
+            let key_end = (item.start..item.end)
+                .find(|&i| self.symbol(i, b'='))
+                .unwrap_or(item.start + 1);
+            let key = self.text(item.start, key_end);
+            let rule = property(if key.starts_with(['\'', '"']) {
+                unquoted(key)
+            } else {
+                key
+            });
+            self.note(item.start, item.end, rule.outcome, rule.note);
+            if !rule.keep {
+                gone.push(index);
+            }
+        }
+        if gone.len() == items.len() {
+            let end = self.after_bracket(at + 1);
+            self.cut(at, end);
+            return;
+        }
+        let ranges: Vec<_> = items.iter().map(|i| self.range(i.start, i.end)).collect();
+        for &index in &gone {
+            self.edits.delete_item(&ranges, index, &gone);
+        }
+    }
+
+    /// `FLOW ...` inside `CREATE STREAMING TABLE`.
+    fn inline_flow(&mut self, at: usize) {
+        if self.are(at + 1, "AUTO CDC") {
+            self.change_flow(at + 3);
+        } else if self.are(at + 1, "INSERT BY NAME") {
+            let range = self.range(at, at + 4);
+            self.edits.replace(range, "AS");
+            self.note(at, at + 4, Outcome::Translated, "");
+        } else {
+            self.other_flow(at + 1);
+        }
+    }
+
+    /// A flow that is neither a plain insert nor a change flow.
+    fn other_flow(&mut self, at: usize) {
+        let note = if self.are(at, "INSERT ONCE") {
+            "left as written: a flow that runs once has no equal. Load the old data in a separate job, or let the flow run on every update"
+        } else {
+            "left as written: only inserts and `AUTO CDC` flows have an equal"
+        };
+        let end = (at + 3).min(self.tokens.len());
+        self.note(at, end, Outcome::NotTranslated, note);
+    }
+
+    fn flow(&mut self) {
+        let mut at = self.after_name(2);
+        self.note(0, at, Outcome::Translated, "");
+        while at < self.tokens.len() && !self.is(at, "AS") {
+            if self.are(at, "DEPENDS ON") {
+                let end = self.after_bracket(at + 2);
+                self.note(
+                    at,
+                    end,
+                    Outcome::NotTranslated,
+                    "left as written: flows run in the order their tables depend on each other, and no other order can be asked for",
+                );
+                at = end;
+            } else {
+                at += 1;
+            }
+        }
+        at += 1;
+        if self.are(at, "INSERT INTO") {
+            return;
+        }
+        let into = if self.are(at, "AUTO CDC") {
+            at + 2
+        } else if self.are(at, "APPLY CHANGES") {
+            let range = self.range(at, at + 2);
+            self.edits.replace(range, "AUTO CDC");
+            at + 2
+        } else {
+            return self.other_flow(at);
+        };
+        self.change_flow(into);
+    }
+
+    /// The older `APPLY CHANGES INTO target FROM ...`: a flow named after its target.
+    fn apply_changes(&mut self) {
+        let after = self.after_name(3);
+        let flow = self.text(after.saturating_sub(1), after).to_owned();
+        self.note(0, after, Outcome::Translated, "");
+        let range = self.range(0, 3);
+        self.edits
+            .replace(range, format!("CREATE FLOW {flow} AS AUTO CDC INTO"));
+        self.change_flow(after);
+    }
+
+    /// The clauses of a change flow, from `at` on.
+    fn change_flow(&mut self, at: usize) {
+        const ENDS: [&str; 9] = [
+            "APPLY", "SEQUENCE", "COLUMNS", "STORED", "TRACK", "IGNORE", "SYSTEM", "KEYS", "FROM",
+        ];
+        let mut i = at;
+        while i < self.tokens.len() {
+            let end = (i + 1..self.tokens.len())
+                .find(|&j| ENDS.iter().any(|w| self.is(j, w)) && !self.symbol(j - 1, b'.'))
+                .unwrap_or(self.tokens.len());
+            let refused = if self.is(i, "ONCE") {
+                Some(
+                    "left as written: a flow that runs once has no equal. Load the old data in a separate job",
+                )
+            } else if self.are(i, "IGNORE NULL UPDATES") {
+                Some(
+                    "left as written: without it, a null in a change would overwrite the stored value. Fill the nulls in the source query",
+                )
+            } else if self.are(i, "APPLY AS TRUNCATE") {
+                Some(
+                    "left as written: a change cannot empty the target. Refresh the table in full when the source is truncated",
+                )
+            } else if self.is(i, "SYSTEM") {
+                Some("left as written: only `SEQUENCE BY` has an equal")
+            } else if self.are(i, "COLUMNS TO UPDATE") {
+                Some("left as written: each change must carry the whole row")
+            } else if self.are(i, "STORED AS SCD TYPE 2") {
+                Some(HISTORY_NOTE)
+            } else if self.are(i, "STORED AS BITEMPORAL") {
+                Some("left as written: there are no bitemporal tables")
+            } else {
+                None
+            };
+            if let Some(note) = refused {
+                let end = if self.is(i, "ONCE") { i + 1 } else { end };
+                self.note(i, end, Outcome::NotTranslated, note);
+            } else if self.is(i, "COLUMNS")
+                && !self.symbol(i + 1, b'(')
+                && !self.symbol(i + 1, b'*')
+            {
+                // Spark needs the brackets.
+                let list = self.range(i + 1, end);
+                self.edits.insert(list.start, "(");
+                self.edits.insert(list.end, ")");
+            }
+            // A bracketed condition or query is skipped whole: its words are not clauses.
+            i = (i..end)
+                .find(|&j| self.symbol(j, b'('))
+                .map_or(end, |open| {
+                    self.next_clause(self.after_bracket(open), &ENDS)
+                });
+        }
+    }
+
+    fn next_clause(&self, from: usize, ends: &[&str]) -> usize {
+        (from..self.tokens.len())
+            .find(|&j| ends.iter().any(|w| self.is(j, w)))
+            .unwrap_or(self.tokens.len())
+    }
+}
+
+/// The start of a construct, for the report: the whole of a long statement helps nobody.
+pub(crate) fn shorten(text: &str) -> String {
+    const MOST: usize = 100;
+    let line = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    match line.char_indices().nth(MOST) {
+        Some((end, _)) => format!("{} ...", line.get(..end).unwrap_or_default()),
+        None => line,
+    }
+}

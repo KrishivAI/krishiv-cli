@@ -1,0 +1,269 @@
+// SPDX-License-Identifier: Apache-2.0
+//! Pipeline Python: what is written, and what the report says of it.
+
+use krishiv_convert::{Check, Outcome, convert_python};
+
+fn text(python: &str) -> String {
+    convert_python("a.py", python).text
+}
+
+fn with(outcome: Outcome, python: &str) -> Vec<String> {
+    convert_python("a.py", python)
+        .entries
+        .into_iter()
+        .filter(|e| e.outcome == outcome)
+        .map(|e| e.construct)
+        .collect()
+}
+
+fn check(dataset: &str, name: &str, expr: &str) -> Check {
+    Check {
+        dataset: dataset.into(),
+        name: name.into(),
+        expr: expr.into(),
+    }
+}
+
+#[test]
+fn a_table_follows_what_its_function_reads() {
+    let old = r#"import dlt
+
+def source():
+    return spark.readStream.table("raw.events")
+
+@dlt.table(name="events", comment="c")
+def f():
+    return source()
+
+@dlt.table
+def daily():
+    return dlt.read("events").groupBy("day").count()
+
+@dlt.view()
+def recent():
+    return spark.sql("SELECT * FROM LIVE.daily")
+
+@dlt.table
+def by_sql():
+    return spark.sql("SELECT * FROM STREAM(LIVE.events)")
+"#;
+    let new = r#"from pyspark import pipelines as dp
+
+def source():
+    return spark.readStream.table("raw.events")
+
+@dp.table(name="events", comment="c")
+def f():
+    return source()
+
+@dp.materialized_view
+def daily():
+    return spark.read.table("events").groupBy("day").count()
+
+@dp.temporary_view()
+def recent():
+    return spark.sql("SELECT * FROM daily")
+
+@dp.table
+def by_sql():
+    return spark.sql("SELECT * FROM STREAM(events)")
+"#;
+    assert_eq!(text(old), new);
+    assert!(
+        convert_python("a.py", old)
+            .entries
+            .iter()
+            .all(|e| e.outcome == Outcome::Translated)
+    );
+    assert_eq!(text(new), new);
+}
+
+#[test]
+fn a_table_that_reads_nothing_known_is_reported() {
+    let python = "import dlt\n@dlt.table\ndef a():\n    return helper.load()\n";
+    assert!(text(python).contains("@dp.materialized_view"));
+    assert_eq!(with(Outcome::Different, python), ["dlt.table"]);
+}
+
+#[test]
+fn every_way_to_import_the_module_works() {
+    let body = "\n@M.table\ndef a():\n    return spark.readStream.table('b')\n";
+    for (old, old_name, new, new_name) in [
+        (
+            "import dlt as x",
+            "x",
+            "from pyspark import pipelines as x",
+            "x",
+        ),
+        ("import dlt; dp = 1", "dlt", "import dlt; dp = 1", "dlt"),
+        (
+            "dp = 1\nimport dlt",
+            "dlt",
+            "dp = 1\nfrom pyspark import pipelines as dlt",
+            "dlt",
+        ),
+        (
+            "from pyspark import pipelines as p",
+            "p",
+            "from pyspark import pipelines as p",
+            "p",
+        ),
+    ] {
+        let source = format!("{old}{}", body.replace('M', old_name));
+        assert_eq!(
+            text(&source),
+            format!("{new}{}", body.replace('M', new_name))
+        );
+    }
+    assert_eq!(
+        text(
+            "from dlt import (\n    table,\n    read_stream as rs,\n)\n@table\ndef a():\n    return rs('b')\n"
+        ),
+        "from pyspark import pipelines as dp\n@dp.table\ndef a():\n    return spark.readStream.table('b')\n"
+    );
+    for refused in ["from dlt import *\n", "import os, dlt\n"] {
+        assert_eq!(text(refused), refused);
+        assert_eq!(with(Outcome::NotTranslated, refused).len(), 1);
+    }
+}
+
+#[test]
+fn expectations_that_warn_become_checks() {
+    let python = r#"import dlt
+RULES = {
+    "a set": "a IS NOT NULL",
+    "b": "b > " "0",
+}
+
+@dlt.table(name="t")
+@dlt.expect("c", "c < 1")  # why
+@dlt.expect_all(RULES)
+@dlt.expect_all({"d": "d = 'x'"})
+def f():
+    return spark.readStream.table("s")
+"#;
+    let converted = convert_python("a.py", python);
+    assert_eq!(
+        converted.checks,
+        [
+            check("t", "c", "c < 1"),
+            check("t", "a set", "a IS NOT NULL"),
+            check("t", "b", "b > 0"),
+            check("t", "d", "d = 'x'"),
+        ]
+    );
+    assert!(converted.text.contains("@dp.table(name=\"t\")\ndef f():"));
+}
+
+#[test]
+fn an_expectation_is_kept_when_it_drops_fails_or_is_computed() {
+    for (decorator, extra) in [
+        ("expect_or_drop('a', 'a > 0')", ""),
+        ("expect_or_fail('a', 'a > 0')", ""),
+        ("expect_all_or_drop({'a': 'a > 0'})", ""),
+        ("expect('a', f'a > {n}')", ""),
+        ("expect_all(rules())", ""),
+        ("expect_all(R)", "R = {'a': 'b'}\nR['c'] = 'd'\n"),
+        ("expect_all(R)", "R = {'a': 'b'}\nR.update(x)\n"),
+        ("expect_all(R)", "R = {'a': 'b'} | x\n"),
+    ] {
+        let python = format!(
+            "import dlt\n{extra}@dlt.table\n@dlt.{decorator}\ndef t():\n    return spark.read.table('s')\n"
+        );
+        let converted = convert_python("a.py", &python);
+        assert!(converted.checks.is_empty(), "{decorator}");
+        assert!(
+            converted.text.contains(&format!("@dp.{decorator}")),
+            "{decorator}"
+        );
+        assert_eq!(
+            with(Outcome::NotTranslated, &python).len(),
+            1,
+            "{decorator}"
+        );
+    }
+}
+
+#[test]
+fn a_check_needs_a_dataset_whose_name_is_written_out() {
+    let python = "import dlt\nfor n in names:\n    @dlt.table(name=f'{n}_x')\n    @dlt.expect('a', 'a > 0')\n    def t():\n        return spark.read.table(n)\n";
+    let converted = convert_python("a.py", python);
+    assert!(converted.checks.is_empty());
+    assert!(converted.text.contains("    @dp.expect('a', 'a > 0')\n"));
+}
+
+#[test]
+fn arguments_without_an_equal_go_or_stay_by_what_they_guard() {
+    let python = "import dlt\n@dlt.table(\n    name='a',\n    path='/x',\n    temporary=True,\n    row_filter='f ON (b)',\n    table_properties={'quality': 'gold', 'delta.appendOnly': 'true'},\n    cluster_by_auto=False,\n)\ndef t():\n    return spark.readStream.table('s')\n";
+    assert_eq!(
+        text(python),
+        "from pyspark import pipelines as dp\n@dp.table(\n    name='a',\n    row_filter='f ON (b)',\n    table_properties={'quality': 'gold'},\n)\ndef t():\n    return spark.readStream.table('s')\n"
+    );
+    assert_eq!(
+        with(Outcome::NotTranslated, python),
+        ["row_filter='f ON (b)'"]
+    );
+    assert_eq!(with(Outcome::Different, python).len(), 3);
+}
+
+#[test]
+fn change_flows_name_their_arguments_because_the_order_differs() {
+    let python = "import dlt\ndlt.create_target_table('t')\ndlt.apply_changes('LIVE.t', 's', ['id'], 'ts', None, False, stored_as_scd_type='1', apply_as_deletes=expr('d'))\n";
+    assert_eq!(
+        text(python),
+        "from pyspark import pipelines as dp\ndp.create_streaming_table('t')\ndp.create_auto_cdc_flow(target='t', source='s', keys=['id'], sequence_by='ts', stored_as_scd_type='1', apply_as_deletes=expr('d'))\n"
+    );
+    let refused = "import dlt\ndlt.apply_changes(target='t', source='s', keys=['id'], sequence_by='ts', ignore_null_updates=True, stored_as_scd_type=2)\n";
+    assert_eq!(
+        with(Outcome::NotTranslated, refused),
+        ["ignore_null_updates=True", "stored_as_scd_type=2"]
+    );
+    assert!(text(refused).contains("ignore_null_updates=True, stored_as_scd_type=2)"));
+}
+
+#[test]
+fn append_flows_and_streaming_tables() {
+    let python = "import dlt\ndlt.create_streaming_table('t', expect_all={'a': 'a > 0'})\n@dlt.append_flow('t', comment='c')\ndef f():\n    return spark.readStream.table('x.y.z')\n";
+    let converted = convert_python("a.py", python);
+    assert_eq!(
+        converted.text,
+        "from pyspark import pipelines as dp\ndp.create_streaming_table('t')\n@dp.append_flow(target='t')\ndef f():\n    return spark.readStream.table('x.y.z')\n"
+    );
+    assert_eq!(converted.checks, [check("t", "a", "a > 0")]);
+    // The check, the comment, and the table of another catalog.
+    assert_eq!(with(Outcome::Different, python).len(), 3);
+}
+
+#[test]
+fn what_exists_only_on_the_other_platform_is_reported() {
+    let python = "# Databricks notebook source\n# MAGIC %pip install x\n# MAGIC -U\nimport dlt\nkey = dbutils.secrets.get('a', 'b')\n@dlt.table\ndef t():\n    return spark.readStream.format('cloudFiles').load('/x')\ndlt.apply_changes_from_snapshot(target='t')\ndlt.something_new()\nx = dlt.table\n";
+    assert_eq!(
+        with(Outcome::NotTranslated, python),
+        [
+            "# MAGIC %pip install x",
+            "dbutils.secrets.get",
+            "format('cloudFiles')",
+            "dlt.apply_changes_from_snapshot(target='t')",
+        ]
+    );
+    assert_eq!(
+        with(Outcome::NotRecognised, python),
+        ["dlt.something_new()", "dlt.table"]
+    );
+}
+
+#[test]
+fn a_file_that_cannot_be_read_is_left_alone() {
+    let python = "import dlt\nx = (1\n";
+    let converted = convert_python("a.py", python);
+    assert_eq!(converted.text, python);
+    assert_eq!(converted.entries[0].line, 2);
+}
+
+#[test]
+fn a_file_without_a_pipeline_is_not_touched() {
+    let python = "import os\n\n@cache\ndef a():\n    return os.name\n";
+    let converted = convert_python("a.py", python);
+    assert_eq!(converted.text, python);
+    assert!(converted.entries.is_empty());
+}

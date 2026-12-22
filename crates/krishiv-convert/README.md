@@ -1,0 +1,56 @@
+# krishiv-convert
+
+Compatibility with Databricks pipeline source files: reads the SQL and Python of a pipeline written for Databricks
+and writes files for open Spark's declarative pipelines, which Krishiv runs, with a report of every change.
+
+The report gives each construct one outcome:
+
+| Outcome | What it means |
+|---|---|
+| translated | The new text means the same. |
+| translated with a difference | The pipeline runs; the note says what differs. |
+| not translated | Left in the file as written; the note says why and what to do. |
+| not recognised | Left in the file as written; the converter does not know it. |
+
+Two rules decide the outcome:
+
+- **Nothing is weakened in silence.** What decides which rows a table holds, or who may read them, is never removed.
+  Without an equal it stays as written, so the pipeline fails to start instead of giving other data.
+- **No user code is run.** Files are read as text. What is computed at run time is reported, not guessed.
+
+## What is translated
+
+| In the source | Written as |
+|---|---|
+| `import dlt`, `@dlt.table` | `from pyspark import pipelines as dp`; `@dp.table` when the function reads a stream, else `@dp.materialized_view` |
+| `@dlt.view` | `@dp.temporary_view` |
+| `dlt.read`, `dlt.read_stream` | `spark.read.table`, `spark.readStream.table` |
+| `apply_changes(...)` | `create_auto_cdc_flow(...)` with named arguments: the order differs in open Spark |
+| `CREATE OR REFRESH ...`, `CREATE LIVE TABLE`, `CREATE STREAMING LIVE TABLE` | `CREATE MATERIALIZED VIEW`, `CREATE STREAMING TABLE` |
+| `APPLY CHANGES INTO t` | `CREATE FLOW t AS AUTO CDC INTO t` |
+| `LIVE.` before a name | removed |
+| An expectation that only warns | a check beside the pipeline |
+
+An expectation that drops rows or fails the update is not translated: a check only warns. Row filters, column masks,
+flows that run once, `IGNORE NULL UPDATES` and Auto Loader are not translated either.
+
+The mapping follows the public Databricks documentation (read in December 2026) and Spark 4.3.0's grammar and
+`pyspark.pipelines`. `CREATE LIVE TABLE`, `CREATE LIVE VIEW` and `APPLY CHANGES INTO` are older forms that the current
+documentation no longer describes.
+
+## Use
+
+```rust
+let converted = krishiv_convert::convert_sql(
+    "orders.sql",
+    "CREATE OR REFRESH STREAMING TABLE orders AS SELECT * FROM STREAM(LIVE.raw)",
+);
+assert_eq!(
+    converted.text,
+    "CREATE STREAMING TABLE orders AS SELECT * FROM STREAM(raw)"
+);
+```
+
+Databricks is a trademark of Databricks, Inc. This project is not affiliated with it.
+
+Licensed under the Apache License, Version 2.0.

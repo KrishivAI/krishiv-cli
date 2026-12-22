@@ -1,0 +1,21 @@
+[package]
+name = "krishiv-convert"
+description = "Converts Databricks pipeline source files to Spark Declarative Pipelines, with a report of what did not carry over"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+authors.workspace = true
+readme = "README.md"
+keywords = ["krishiv", "spark", "pipelines", "migration"]
+categories = ["development-tools", "parser-implementations"]
+# Draft: not released until `krishiv convert` works end to end.
+publish = false
+
+[dependencies]
+serde_json.workspace = true
+
+[lints]
+workspace = true
