@@ -209,7 +209,11 @@ def f():
             check("t", "d", "d = 'x'"),
         ]
     );
-    assert!(converted.text.contains("@dp.table(name=\"t\")\n# why\ndef f():"));
+    assert!(
+        converted
+            .text
+            .contains("@dp.table(name=\"t\")\n# why\ndef f():")
+    );
 }
 
 #[test]
