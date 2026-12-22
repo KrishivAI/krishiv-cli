@@ -286,6 +286,7 @@
             "schema": {
               "maxLength": 255,
               "minLength": 1,
+              "pattern": "^[!-~]{1,255}$",
               "type": "string"
             }
           },
@@ -365,6 +366,17 @@
             "schema": {
               "type": "string"
             }
+          },
+          {
+            "in": "query",
+            "name": "wait_timeout",
+            "required": false,
+            "schema": {
+              "default": 0,
+              "maximum": 30,
+              "minimum": 0,
+              "type": "integer"
+            }
           }
         ],
         "responses": {
@@ -421,6 +433,14 @@
             "in": "path",
             "name": "statement",
             "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "page_token",
+            "required": false,
             "schema": {
               "type": "string"
             }
@@ -491,6 +511,7 @@
             "schema": {
               "maxLength": 255,
               "minLength": 1,
+              "pattern": "^[!-~]{1,255}$",
               "type": "string"
             }
           },
@@ -583,6 +604,9 @@
         "additionalProperties": false,
         "properties": {
           "client_name": {
+            "maxLength": 200,
+            "minLength": 1,
+            "pattern": "^[\\t\\n\\x0B\\x0C\\r \\x85\\xA0\\u1680\\u2000-\\u200A\\u2028\\u2029\\u202F\\u205F\\u3000]*[^\\t\\n\\x0B\\x0C\\r \\x85\\xA0\\u1680\\u2000-\\u200A\\u2028\\u2029\\u202F\\u205F\\u3000\\x00-\\x1F\\x7F-\\x9F](?:[^\\x00-\\x1F\\x7F-\\x9F]*[^\\t\\n\\x0B\\x0C\\r \\x85\\xA0\\u1680\\u2000-\\u200A\\u2028\\u2029\\u202F\\u205F\\u3000\\x00-\\x1F\\x7F-\\x9F])?[\\t\\n\\x0B\\x0C\\r \\x85\\xA0\\u1680\\u2000-\\u200A\\u2028\\u2029\\u202F\\u205F\\u3000]*$",
             "type": "string"
           }
         },
@@ -624,20 +648,27 @@
         "type": "object"
       },
       "ErrorCode": {
-        "enum": [
-          "invalid_request",
-          "unauthenticated",
-          "permission_denied",
-          "quota_exceeded",
-          "not_found",
-          "conflict",
-          "idempotency_mismatch",
-          "rate_limited",
-          "not_ready",
-          "unavailable",
-          "internal"
-        ],
-        "type": "string"
+        "anyOf": [
+          {
+            "enum": [
+              "invalid_request",
+              "unauthenticated",
+              "permission_denied",
+              "quota_exceeded",
+              "not_found",
+              "conflict",
+              "idempotency_mismatch",
+              "rate_limited",
+              "not_ready",
+              "unavailable",
+              "internal"
+            ],
+            "type": "string"
+          },
+          {
+            "type": "string"
+          }
+        ]
       },
       "ErrorDetails": {
         "oneOf": [
@@ -811,9 +842,7 @@
           },
           "rows": {
             "items": {
-              "items": {
-                "type": "object"
-              },
+              "items": {},
               "type": "array"
             },
             "type": "array"
@@ -845,6 +874,13 @@
             },
             "type": [
               "object",
+              "null"
+            ]
+          },
+          "positional_parameters": {
+            "items": {},
+            "type": [
+              "array",
               "null"
             ]
           },
@@ -961,12 +997,19 @@
         "type": "string"
       },
       "Theme": {
-        "enum": [
-          "system",
-          "light",
-          "dark"
-        ],
-        "type": "string"
+        "anyOf": [
+          {
+            "enum": [
+              "system",
+              "light",
+              "dark"
+            ],
+            "type": "string"
+          },
+          {
+            "type": "string"
+          }
+        ]
       },
       "TokenRequest": {
         "additionalProperties": false,
@@ -993,14 +1036,21 @@
         "type": "object"
       },
       "WireState": {
-        "enum": [
-          "pending",
-          "running",
-          "succeeded",
-          "failed",
-          "cancelled"
-        ],
-        "type": "string"
+        "anyOf": [
+          {
+            "enum": [
+              "pending",
+              "running",
+              "succeeded",
+              "failed",
+              "cancelled"
+            ],
+            "type": "string"
+          },
+          {
+            "type": "string"
+          }
+        ]
       },
       "Workspace": {
         "properties": {
@@ -1044,16 +1094,23 @@
         "type": "object"
       },
       "WorkspaceId": {
-        "pattern": "^ws_[0-9a-hjkmnp-tv-z]{26}$",
+        "pattern": "^ws_[0-7][0-9a-hjkmnp-tv-z]{25}$",
         "type": "string"
       },
       "WorkspaceState": {
-        "enum": [
-          "creating",
-          "active",
-          "deleted"
-        ],
-        "type": "string"
+        "anyOf": [
+          {
+            "enum": [
+              "creating",
+              "active",
+              "deleted"
+            ],
+            "type": "string"
+          },
+          {
+            "type": "string"
+          }
+        ]
       }
     }
   }
