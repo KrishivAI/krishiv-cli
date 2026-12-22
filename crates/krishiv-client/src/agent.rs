@@ -56,7 +56,8 @@ pub(crate) enum AgentCommand {
         /// The agent.
         agent: String,
     },
-    /// Show what an agent can use, with the command that takes each thing away.
+    /// Show an agent's workspaces and credentials, with the command that takes each one away. Roles and
+    /// grants are not listed: this is not the full access review.
     Review {
         /// The agent.
         agent: String,
@@ -157,13 +158,17 @@ pub(crate) fn agent(
             }
         }
         AgentCommand::List { owner, workspace } => {
+            // Before the list is read, so that a mistyped owner costs no request for it.
+            let owner = match owner {
+                Some(owner) => Some(owner_of(&s, owner)?["id"].clone()),
+                None => None,
+            };
             let path = match workspace {
                 Some(w) => format!("/api/v1/w/{}/agents", segment(&s.workspace(w)?)),
                 None => AGENTS.to_owned(),
             };
             let mut all = s.list(&path)?;
-            if let Some(owner) = owner {
-                let id = owner_of(&s, owner)?["id"].clone();
+            if let Some(id) = owner {
                 all.retain(|a| a.pointer("/owner/id") == Some(&id));
             }
             if args.json {
@@ -394,6 +399,7 @@ fn review(
         .ok_or_else(|| api::missing(AGENTS, "id"))?
         .to_owned();
     let mut admitted = Vec::new();
+    let mut not_checked = Vec::new();
     for ws in s.list("/api/v1/org/workspaces")? {
         let (ws_id, name) = (text(&ws, "id"), text(&ws, "name"));
         match s.list(&format!("/api/v1/w/{}/agents", segment(&ws_id))) {
@@ -402,13 +408,16 @@ fn review(
                     .iter()
                     .any(|a| a.get("id").and_then(Value::as_str) == Some(id.as_str()))
                 {
-                    admitted.push(name);
+                    admitted.push((ws_id, name));
                 }
             }
-            // One workspace the caller may not read must not hide the others.
-            Err(e) => {
+            // One workspace the caller may not read must not hide the others. Every other failure ends the
+            // review: it says nothing about the workspaces that were not reached.
+            Err(PlatformError::Api(e)) if matches!(e.status, 403 | 404) => {
                 let _ = writeln!(err, "not checked: workspace {name}: {e}");
+                not_checked.push(name);
             }
+            Err(e) => return Err(e),
         }
     }
     let credentials = s.list(&format!("{AGENTS}/{}/credentials", segment(&id)))?;
@@ -416,30 +425,50 @@ fn review(
         let _ = writeln!(
             out,
             "{}",
-            json!({"agent": found, "workspaces": admitted, "credentials": credentials})
+            json!({"agent": found, "workspaces": names(&admitted), "not_checked": not_checked,
+                   "credentials": credentials})
         );
-        return Ok(());
+        return complete(&not_checked);
     }
     show(out, &found);
-    let name = text(&found, "name");
+    // The commands take the id: a name can hold what a shell would read as more than text.
+    let by_id = api::clean(&id);
     let _ = writeln!(out, "\nworkspaces:");
     if admitted.is_empty() {
         let _ = writeln!(out, "  none");
     }
-    for ws in &admitted {
-        let _ = writeln!(out, "  {ws}    remove: krishiv agent remove {name} -w {ws}");
+    for (ws_id, name) in &admitted {
+        let _ = writeln!(
+            out,
+            "  {name}    remove: krishiv agent remove {by_id} -w {ws_id}"
+        );
     }
     let _ = writeln!(out, "\ncredentials:");
     table(out, &CREDENTIAL_HEADER, &credential_rows(&credentials));
     let _ = writeln!(
         out,
-        "  end one: krishiv agent credential revoke {name} <ID>"
+        "  end one: krishiv agent credential revoke {by_id} <ID>"
     );
     let _ = writeln!(
         out,
         "\nRoles and grants are not listed here; see the agent in the console."
     );
-    Ok(())
+    complete(&not_checked)
+}
+
+fn names(all: &[(String, String)]) -> Vec<&str> {
+    all.iter().map(|(_, name)| name.as_str()).collect()
+}
+
+/// A review that left workspaces out does not succeed.
+fn complete(not_checked: &[String]) -> Result<(), PlatformError> {
+    if not_checked.is_empty() {
+        return Ok(());
+    }
+    Err(PlatformError::Other(format!(
+        "incomplete: {} workspace(s) not checked",
+        not_checked.len()
+    )))
 }
 
 #[cfg(test)]
@@ -514,7 +543,7 @@ mod tests {
             vec![list(&[])],
         );
         assert_eq!(result, Err(crate::api::EXIT_USAGE));
-        assert_eq!(requests.len(), 1);
+        assert!(requests.is_empty());
     }
 
     #[test]
@@ -657,12 +686,82 @@ mod tests {
                 list(&[json!({"id": "agc_1", "client_id": "cid"})]),
             ],
         );
-        assert_eq!(result, Ok(()));
+        assert_eq!(result, Err(crate::api::EXIT_FAILED));
         assert!(
-            out.contains("krishiv agent remove nightly -w prod"),
+            out.contains(&format!("krishiv agent remove {SP} -w ws_a")),
             "{out}"
         );
         assert!(out.contains("agc_1"), "{out}");
         assert!(err.contains("not checked: workspace secret"), "{err}");
+    }
+
+    #[test]
+    fn review_json_lists_what_it_did_not_check_and_stops_on_other_failures() {
+        let spaces = || list(&[json!({"id": "ws_b", "name": "secret"})]);
+        let answer =
+            |status: u16| Reply::json(status, &json!({"error": {"code": "x", "message": "no"}}));
+        let (out, _, _, result) = run(
+            AgentCommand::Review { agent: SP.into() },
+            true,
+            vec![ok(&one_agent()), spaces(), answer(403), list(&[])],
+        );
+        assert_eq!(result, Err(crate::api::EXIT_FAILED));
+        let doc: Value = serde_json::from_str(&out).unwrap();
+        assert_eq!(doc["not_checked"], json!(["secret"]));
+        let (out, _, requests, result) = run(
+            AgentCommand::Review { agent: SP.into() },
+            true,
+            vec![ok(&one_agent()), spaces(), answer(401)],
+        );
+        assert_eq!(result, Err(crate::api::EXIT_AUTH));
+        assert_eq!(requests.len(), 3);
+        assert!(out.is_empty(), "{out}");
+    }
+
+    #[test]
+    fn list_in_a_workspace_and_credentials_use_their_routes_and_follow_pages() {
+        let ws = "ws_01jde6x3rgf8xsrbaebxn7q34x";
+        let first = Reply::json(
+            200,
+            &json!({"items": [one_agent()], "next_page_token": "p 2"}),
+        );
+        let (out, _, requests, result) = run(
+            AgentCommand::List {
+                owner: None,
+                workspace: Some(ws.into()),
+            },
+            false,
+            vec![first, list(&[])],
+        );
+        assert_eq!(result, Ok(()));
+        assert!(out.contains("nightly"), "{out}");
+        assert_eq!(
+            requests[1].0,
+            format!("GET /api/v1/w/{ws}/agents?page_size=1000&page_token=p%202")
+        );
+        let (_, _, requests, result) = run(
+            AgentCommand::Credential {
+                command: CredentialCommand::List { agent: SP.into() },
+            },
+            false,
+            vec![list(&[])],
+        );
+        assert_eq!(result, Ok(()));
+        assert_eq!(
+            requests[0].0,
+            format!("GET /api/v1/org/agents/{SP}/credentials?page_size=1000")
+        );
+    }
+
+    #[test]
+    fn server_text_cannot_steer_the_terminal() {
+        let mut agent = one_agent();
+        agent["purpose"] = json!("a\u{1b}[2Jb\u{202e}c");
+        let (out, ..) = run(
+            AgentCommand::Show { agent: SP.into() },
+            false,
+            vec![ok(&agent)],
+        );
+        assert!(out.contains("purpose: a[2Jbc"), "{out}");
     }
 }

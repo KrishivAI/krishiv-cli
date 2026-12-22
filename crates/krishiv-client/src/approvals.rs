@@ -2,6 +2,7 @@
 //! `krishiv approvals`: the proposals agents have filed in a workspace, and the person's decision on each.
 
 use std::io::{BufRead, IsTerminal, Write};
+use std::time::SystemTime;
 
 use serde_json::{Value, json};
 
@@ -29,8 +30,12 @@ pub struct ApprovalsArgs {
 /// What to do with proposals; `list` when nothing is named.
 #[derive(Debug, clap::Subcommand)]
 pub(crate) enum ApprovalsCommand {
-    /// List proposals.
-    List,
+    /// List proposals: the ones that wait for a decision.
+    List {
+        /// Which.
+        #[arg(long, value_enum, default_value_t = State::Open)]
+        state: State,
+    },
     /// Show a proposal in full.
     Show {
         /// The proposal (`prp_...`).
@@ -49,6 +54,16 @@ pub(crate) enum ApprovalsCommand {
         /// The proposal.
         id: String,
     },
+}
+
+/// Which proposals `list` shows.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, clap::ValueEnum)]
+pub(crate) enum State {
+    /// Those that wait for a decision.
+    #[default]
+    Open,
+    /// Every one.
+    All,
 }
 
 /// Where the confirmation of `accept` comes from.
@@ -101,9 +116,14 @@ pub(crate) fn approvals(
     let s = Session::open(args.profile.as_deref(), env)?;
     let base = format!("/api/v1/w/{}/proposals", segment(&s.workspace(name)?));
     let one = |id: &str| format!("{base}/{}", segment(id));
-    match args.command.as_ref().unwrap_or(&ApprovalsCommand::List) {
-        ApprovalsCommand::List => {
-            let all = s.list(&base)?;
+    let open = ApprovalsCommand::List { state: State::Open };
+    match args.command.as_ref().unwrap_or(&open) {
+        ApprovalsCommand::List { state } => {
+            let mut all = s.list(&base)?;
+            // The route has no filter.
+            if *state == State::Open {
+                all.retain(|p| p.get("state").and_then(Value::as_str) == Some("open"));
+            }
             if args.json {
                 let _ = writeln!(out, "{}", json!({"items": all}));
             } else {
@@ -131,14 +151,15 @@ pub(crate) fn approvals(
             }
         }
         ApprovalsCommand::Accept { id, yes } => {
+            if !*yes && (args.json || !confirm.terminal) {
+                return Err(PlatformError::Usage(
+                    "nobody to ask: read the proposal with `krishiv approvals show`, then add --yes"
+                        .to_owned(),
+                ));
+            }
+            let p = s.get(&one(id))?;
+            waiting(&p, &api::rfc3339_after(SystemTime::now(), 0))?;
             if !*yes {
-                if args.json || !confirm.terminal {
-                    return Err(PlatformError::Usage(
-                        "nobody to ask: read the proposal with `krishiv approvals show`, then add --yes"
-                            .to_owned(),
-                    ));
-                }
-                let p = s.get(&one(id))?;
                 show(out, &p);
                 // What the person has not seen is not accepted from a prompt.
                 if p.pointer("/payload/held").and_then(Value::as_str) != Some("here") {
@@ -171,6 +192,30 @@ pub(crate) fn approvals(
                 &s.post(&format!("{}:reject", one(id)), None)?,
             );
         }
+    }
+    Ok(())
+}
+
+/// That `p` still waits for a decision at `now` (RFC 3339 UTC).
+fn waiting(p: &Value, now: &str) -> Result<(), PlatformError> {
+    let state = text(p, "state");
+    if state != "open" {
+        return Err(PlatformError::Other(format!(
+            "{} is {state}, not open: there is nothing to accept",
+            text(p, "id")
+        )));
+    }
+    // To the second: the first 19 characters of two UTC times sort as the times do.
+    let expires = text(p, "expires_at");
+    if expires
+        .get(..19)
+        .zip(now.get(..19))
+        .is_some_and(|(e, n)| e <= n)
+    {
+        return Err(PlatformError::Other(format!(
+            "{} expired at {expires}",
+            text(p, "id")
+        )));
     }
     Ok(())
 }
@@ -332,10 +377,38 @@ mod tests {
             accept(true),
             false,
             "",
-            vec![ok(&proposal("applied", "here"))],
+            vec![
+                ok(&proposal("open", "storage")),
+                ok(&proposal("applied", "here")),
+            ],
         );
         assert_eq!(result, Ok(()));
-        assert_eq!(requests.len(), 1);
+        assert_eq!(requests.len(), 2);
+    }
+
+    #[test]
+    fn nothing_but_an_open_unexpired_proposal_is_accepted() {
+        let mut old = proposal("open", "here");
+        old["expires_at"] = json!("2020-01-01T00:00:00Z");
+        for found in [proposal("rejected", "here"), old] {
+            for yes in [false, true] {
+                let (_, requests, result) = run(accept(yes), true, "y\n", vec![ok(&found)]);
+                assert_eq!(result, Err(crate::api::EXIT_FAILED));
+                assert_eq!(requests.len(), 1);
+            }
+        }
+    }
+
+    #[test]
+    fn list_shows_open_proposals_unless_all_are_asked_for() {
+        let mut done = proposal("applied", "here");
+        done["id"] = json!("prp_2");
+        let both = || vec![list(&[proposal("open", "here"), done.clone()])];
+        let (out, ..) = run(None, false, "", both());
+        assert!(out.contains("prp_1") && !out.contains("prp_2"), "{out}");
+        let all = Some(ApprovalsCommand::List { state: State::All });
+        let (out, ..) = run(all, false, "", both());
+        assert!(out.contains("prp_2"), "{out}");
     }
 
     #[test]

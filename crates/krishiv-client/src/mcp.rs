@@ -7,6 +7,7 @@ use std::io::Write;
 use serde_json::json;
 
 use crate::api::{self, PlatformError, client_for, profile_name};
+use crate::http::is_loopback;
 use crate::sql::segment;
 use crate::token_store::StoreEnv;
 
@@ -39,6 +40,10 @@ pub(crate) struct ConfigArgs {
     /// The profile whose platform to name (default `KRISHIV_PROFILE`, else `default`).
     #[arg(short = 'p', long)]
     pub(crate) profile: Option<String>,
+    /// The host of the MCP server, when it is not the platform's own (only a platform on this machine
+    /// serves both on one host).
+    #[arg(long)]
+    pub(crate) mcp_host: Option<String>,
 }
 
 /// The clients whose setup is known.
@@ -54,6 +59,21 @@ pub(crate) enum McpClient {
     Vscode,
     /// Any other client of MCP's streamable HTTP transport.
     Other,
+}
+
+/// The host of the platform that is signed in to.
+fn platform_host(args: &ConfigArgs, env: &StoreEnv) -> Result<String, PlatformError> {
+    if let Some(host) = &env.host {
+        return Ok(host.clone());
+    }
+    let profile = profile_name(args.profile.as_deref());
+    let (stored, _) = env.load(&profile)?.ok_or_else(|| {
+        PlatformError::Auth(format!(
+            "no platform to name (profile `{profile}`); run `krishiv login https://<host>` or set \
+             KRISHIV_HOST"
+        ))
+    })?;
+    Ok(stored.host)
 }
 
 /// Runs `krishiv mcp`; the process exit code.
@@ -73,7 +93,8 @@ pub fn run_mcp(args: &McpArgs) -> i32 {
     api::finish(result, "mcp config", false, &mut err)
 }
 
-/// `mcp config` over `env`. The host is `KRISHIV_HOST`, else the signed-in profile's.
+/// `mcp config` over `env`. The host is `--mcp-host`; without it the platform's (`KRISHIV_HOST`, else the
+/// signed-in profile's), only when that is this machine.
 pub(crate) fn config(
     args: &ConfigArgs,
     default_workspace: Option<&str>,
@@ -89,20 +110,19 @@ pub(crate) fn config(
                 "name a workspace with --workspace or KRISHIV_WORKSPACE".to_owned(),
             )
         })?;
-    let host = match &env.host {
-        Some(host) => host.clone(),
+    let base = match &args.mcp_host {
+        Some(host) => client_for(host)?.base().clone(),
         None => {
-            let profile = profile_name(args.profile.as_deref());
-            let (stored, _) = env.load(&profile)?.ok_or_else(|| {
-                PlatformError::Auth(format!(
-                    "no platform to name (profile `{profile}`); run `krishiv login https://<host>` or set \
-                     KRISHIV_HOST"
-                ))
-            })?;
-            stored.host
+            let base = client_for(&platform_host(args, env)?)?.base().clone();
+            if !is_loopback(&base.host) {
+                return Err(PlatformError::Usage(
+                    "the MCP server has its own address; name it with --mcp-host".to_owned(),
+                ));
+            }
+            base
         }
-    };
-    let base = client_for(&host)?.base().to_url();
+    }
+    .to_url();
     // `segment` leaves nothing a shell or a JSON string would read as more than text.
     let mut url = format!(
         "{}/w/{}/mcp",
@@ -139,6 +159,7 @@ mod tests {
             workspace: Some("default".into()),
             compute: compute.map(str::to_owned),
             profile: None,
+            mcp_host: None,
         };
         let env = StoreEnv {
             host: Some("http://localhost:8470".into()),
@@ -166,12 +187,39 @@ mod tests {
     }
 
     #[test]
+    fn a_remote_platform_needs_the_mcp_host_named() {
+        let mut args = ConfigArgs {
+            client: McpClient::Claude,
+            workspace: Some("default".into()),
+            compute: Some("a\"; rm -rf ~".into()),
+            profile: None,
+            mcp_host: None,
+        };
+        let env = StoreEnv {
+            host: Some("https://platform.example".into()),
+            ..StoreEnv::default()
+        };
+        let mut out = Vec::new();
+        let unnamed = config(&args, None, &env, &mut out).unwrap_err();
+        assert_eq!(unnamed.exit_code(), crate::api::EXIT_USAGE);
+        args.mcp_host = Some("http://mcp.example".into());
+        assert!(config(&args, None, &env, &mut out).is_err());
+        assert!(out.is_empty());
+        args.mcp_host = Some("mcp.example".into());
+        config(&args, None, &env, &mut out).unwrap();
+        let text = String::from_utf8(out).unwrap();
+        assert!(text.contains("https://mcp.example"), "{text}");
+        assert!(text.contains("/mcp/c/a%22%3B%20rm%20-rf%20~\n"), "{text}");
+    }
+
+    #[test]
     fn a_workspace_and_a_platform_are_needed() {
         let args = ConfigArgs {
             client: McpClient::Claude,
             workspace: None,
             compute: None,
             profile: None,
+            mcp_host: None,
         };
         let dir = tempfile::tempdir().unwrap();
         let env = StoreEnv {

@@ -50,14 +50,15 @@ impl Session {
         read(&self.client, path, &self.token, &mut pause)
     }
 
-    /// Every item of the list at `path`, which has no query of its own.
+    /// Every item of the list at `path`.
     pub(crate) fn list(&self, path: &str) -> Result<Vec<Value>, PlatformError> {
         let mut all = Vec::new();
         let mut next: Option<String> = None;
+        let join = if path.contains('?') { '&' } else { '?' };
         for _ in 0..MAX_PAGES {
             let url = match &next {
-                None => format!("{path}?page_size=1000"),
-                Some(t) => format!("{path}?page_size=1000&page_token={}", segment(t)),
+                None => format!("{path}{join}page_size=1000"),
+                Some(t) => format!("{path}{join}page_size=1000&page_token={}", segment(t)),
             };
             let mut page = self.get(&url)?;
             next = page

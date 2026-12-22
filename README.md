@@ -23,11 +23,13 @@ krishiv agent create nightly --purpose "nightly reports"   # an identity an AI t
 krishiv agent admit nightly -w prod          # let it into a workspace; grant it something in the console
 krishiv agent credential new nightly         # the client secret is shown this one time
 krishiv agent suspend nightly --reason "..." # also: list, show, review, resume, remove
-krishiv mcp config --client claude -w prod   # the setup to paste into an MCP client
-krishiv approvals -w prod                    # changes agents proposed; also: show, accept, reject
+krishiv mcp config --client claude -w prod --mcp-host mcp.example.com   # the setup to paste into an MCP client
+krishiv approvals -w prod                    # changes agents proposed (--state all: decided ones too); also: show, accept, reject
 ```
 
 `approvals accept` shows the change and asks first. It needs `--yes` when there is no terminal to ask at.
+`agent review` lists an agent's workspaces and credentials, not its roles and grants; it fails when it could not
+check a workspace. `mcp config` needs `--mcp-host` unless the platform is on this machine.
 
 Exit codes: 0 done, 1 failed, 2 usage, 3 not run (a rate limit or quota), 4 not signed in or denied, 5 not
 found, 6 conflict. With `--json`, an error is one JSON object on stderr. Known limit: no HTTP(S) proxy support yet.
