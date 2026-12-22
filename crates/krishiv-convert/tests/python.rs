@@ -82,7 +82,57 @@ def by_sql():
 fn a_table_that_reads_nothing_known_is_reported() {
     let python = "import dlt\n@dlt.table\ndef a():\n    return helper.load()\n";
     assert!(text(python).contains("@dp.materialized_view"));
-    assert_eq!(with(Outcome::Different, python), ["dlt.table"]);
+    assert_eq!(with(Outcome::NotRecognised, python), ["dlt.table"]);
+}
+
+#[test]
+fn a_function_defined_twice_is_not_guessed() {
+    let python = "import dlt\nif x:\n    def s():\n        return spark.read.table('a')\nelse:\n    def s():\n        return spark.readStream.table('a')\n@dlt.table\ndef a():\n    return s()\n";
+    assert_eq!(with(Outcome::NotRecognised, python), ["dlt.table"]);
+}
+
+#[test]
+fn a_name_given_by_place_is_the_datasets() {
+    let python = "import dlt\n@dlt.expect('c', 'x > 0')\n@dlt.table('orders')\ndef f():\n    return spark.read.table('s')\n";
+    assert_eq!(
+        text(python),
+        "from pyspark import pipelines as dp\n@dp.materialized_view(name='orders')\ndef f():\n    return spark.read.table('s')\n"
+    );
+    assert_eq!(
+        convert_python("a.py", python).checks,
+        [check("orders", "c", "x > 0")]
+    );
+}
+
+#[test]
+fn a_private_table_is_not_made_visible() {
+    let python = "import dlt\n@dlt.table(private=True, temporary=False)\ndef a():\n    return spark.read.table('s')\n";
+    assert!(text(python).contains("(private=True)"));
+    assert_eq!(with(Outcome::NotTranslated, python), ["private=True"]);
+}
+
+#[test]
+fn the_old_prefix_goes_only_where_a_table_is_named() {
+    let python = "import dlt\na = spark.table('live.x')\nb = spark.sql('SELECT live.y FROM LIVE.t live')\nc = spark.sql(\"SELECT 'open FROM LIVE.t\")\nd = spark.sql('SELECT live.y FROM z')\n";
+    assert_eq!(
+        text(python),
+        python
+            .replace("import dlt", "from pyspark import pipelines as dp")
+            .replace("'live.x'", "'x'")
+            .replace("LIVE.t live", "t live")
+    );
+    assert_eq!(with(Outcome::NotRecognised, python).len(), 2);
+}
+
+#[test]
+fn lines_may_end_as_on_windows() {
+    let python = "import dlt\r\n@dlt.expect('é', 'x > 0')\r\n@dlt.view\r\ndef a():\r\n    return spark.read.table('é')\r\n@dlt.expect('é', 'x > 0')\r\n@dlt.table\r\ndef b():\r\n    return dlt.read('a')\r\n";
+    let new = text(python);
+    assert!(
+        new.contains("\r\n@dp.materialized_view\r\ndef b()"),
+        "{new}"
+    );
+    assert_eq!(new.matches('\n').count(), new.matches("\r\n").count());
 }
 
 #[test]
@@ -159,7 +209,7 @@ def f():
             check("t", "d", "d = 'x'"),
         ]
     );
-    assert!(converted.text.contains("@dp.table(name=\"t\")\ndef f():"));
+    assert!(converted.text.contains("@dp.table(name=\"t\")\n# why\ndef f():"));
 }
 
 #[test]
@@ -204,13 +254,13 @@ fn arguments_without_an_equal_go_or_stay_by_what_they_guard() {
     let python = "import dlt\n@dlt.table(\n    name='a',\n    path='/x',\n    temporary=True,\n    row_filter='f ON (b)',\n    table_properties={'quality': 'gold', 'delta.appendOnly': 'true'},\n    cluster_by_auto=False,\n)\ndef t():\n    return spark.readStream.table('s')\n";
     assert_eq!(
         text(python),
-        "from pyspark import pipelines as dp\n@dp.table(\n    name='a',\n    row_filter='f ON (b)',\n    table_properties={'quality': 'gold'},\n)\ndef t():\n    return spark.readStream.table('s')\n"
+        "from pyspark import pipelines as dp\n@dp.table(\n    name='a',\n    temporary=True,\n    row_filter='f ON (b)',\n    table_properties={'quality': 'gold'},\n)\ndef t():\n    return spark.readStream.table('s')\n"
     );
     assert_eq!(
         with(Outcome::NotTranslated, python),
-        ["row_filter='f ON (b)'"]
+        ["temporary=True", "row_filter='f ON (b)'"]
     );
-    assert_eq!(with(Outcome::Different, python).len(), 3);
+    assert_eq!(with(Outcome::Different, python).len(), 2);
 }
 
 #[test]

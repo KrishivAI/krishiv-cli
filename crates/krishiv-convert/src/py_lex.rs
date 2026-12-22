@@ -73,7 +73,7 @@ pub(crate) fn lex(source: &str) -> Result<(Vec<Token>, Vec<Line>), usize> {
                 }
                 continue;
             }
-            b'"' | b'\'' => text(bytes, at, at, &mut at).ok_or(line)?,
+            b'"' | b'\'' => text(bytes, at, at, 0, &mut at).ok_or(line)?,
             b if b.is_ascii_alphabetic() || b == b'_' || b >= 0x80 => {
                 while byte(at).is_ascii_alphanumeric() || byte(at) == b'_' || byte(at) >= 0x80 {
                     at += 1;
@@ -85,7 +85,7 @@ pub(crate) fn lex(source: &str) -> Result<(Vec<Token>, Vec<Line>), usize> {
                         .iter()
                         .all(|b| b"rRbBuUfFtT".contains(b));
                 if is_prefix && matches!(byte(at), b'"' | b'\'') {
-                    text(bytes, start, at, &mut at).ok_or(line)?
+                    text(bytes, start, at, 0, &mut at).ok_or(line)?
                 } else {
                     Kind::Name
                 }
@@ -145,8 +145,15 @@ fn end_line(tokens: &[Token], first: usize, margin: usize) -> Line {
     }
 }
 
-/// The string whose prefix starts at `start` and whose quote is at `quote`; `at` moves behind it.
-fn text(bytes: &[u8], start: usize, quote: usize, at: &mut usize) -> Option<Kind> {
+/// How deep strings may stand in the braces of other strings. No one writes more, and the reader calls itself.
+const DEEPEST: usize = 50;
+
+/// The string whose prefix starts at `start` and whose quote is at `quote`; `at` moves behind it. It stands
+/// inside as many other strings as `inside` says.
+fn text(bytes: &[u8], start: usize, quote: usize, inside: usize, at: &mut usize) -> Option<Kind> {
+    if inside > DEEPEST {
+        return None;
+    }
     let prefix = String::from_utf8_lossy(bytes.get(start..quote)?).to_lowercase();
     let mark = *bytes.get(quote)?;
     let long = bytes.get(quote..quote + 3) == Some(&[mark; 3]);
@@ -161,7 +168,7 @@ fn text(bytes: &[u8], start: usize, quote: usize, at: &mut usize) -> Option<Kind
             // Code inside the braces of an f-string, which may hold strings of its own.
             match b {
                 b'\'' | b'"' => {
-                    text(bytes, i, i, &mut i)?;
+                    text(bytes, i, i, inside + 1, &mut i)?;
                     continue;
                 }
                 b'{' => depth += 1,
@@ -239,5 +246,6 @@ mod tests {
         assert_eq!(lex("a\n'b"), Err(2));
         assert_eq!(lex("a\nf(\n1"), Err(2));
         assert_eq!(lex(")"), Err(1));
+        assert_eq!(lex(&"f'{".repeat(100_000)), Err(1));
     }
 }

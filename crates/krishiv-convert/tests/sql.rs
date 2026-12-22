@@ -72,15 +72,62 @@ fn datasets_take_the_words_of_open_spark() {
 #[test]
 fn text_and_comments_stay_as_they_are() {
     let sql = "-- LIVE.a; CREATE LIVE TABLE\nCREATE MATERIALIZED VIEW a\n  COMMENT 'from LIVE.b; x'\nAS SELECT live.x, t.live.y FROM b;\n";
-    // `live.x` is taken for the old prefix: the two cannot be told apart, and `LIVE` was reserved for it.
-    assert_eq!(text(sql), sql.replace("SELECT live.x", "SELECT x"));
+    assert_eq!(text(sql), sql);
+    // It may be the old prefix or a column's.
+    assert_eq!(with(Outcome::NotRecognised, sql), ["live.x"]);
 }
 
 #[test]
-fn a_private_table_becomes_visible_and_the_report_says_so() {
+fn the_old_prefix_goes_only_where_a_table_is_named() {
+    for (old, new) in [
+        (
+            "SELECT * FROM LIVE.a, live.b x JOIN LIVE.c ON x.i = c.i",
+            "SELECT * FROM a, b x JOIN c ON x.i = c.i",
+        ),
+        (
+            "SELECT LIVE.a.x FROM LIVE.a WHERE y IN (SELECT z FROM (LIVE.b))",
+            "SELECT a.x FROM a WHERE y IN (SELECT z FROM (b))",
+        ),
+        ("SELECT * FROM STREAM LIVE.a", "SELECT * FROM STREAM a"),
+        ("SELECT * FROM `LIVE`.a", "SELECT * FROM `LIVE`.a"),
+        (
+            "SELECT live.x, live.y FROM events live",
+            "SELECT live.x, live.y FROM events live",
+        ),
+        (
+            "WITH live AS (SELECT * FROM LIVE.a) SELECT live.x FROM live",
+            "WITH live AS (SELECT * FROM a) SELECT live.x FROM live",
+        ),
+        (
+            "SELECT extract(YEAR FROM live.ts) FROM LIVE.a AS live",
+            "SELECT extract(YEAR FROM live.ts) FROM a AS live",
+        ),
+        (
+            "SELECT * FROM LIVE.a live WHERE x IS DISTINCT FROM live.y",
+            "SELECT * FROM a live WHERE x IS DISTINCT FROM live.y",
+        ),
+        (
+            "SELECT 'LIVE.é;' AS é FROM LIVE.été;\r\nSELECT 1",
+            "SELECT 'LIVE.é;' AS é FROM été;\r\nSELECT 1",
+        ),
+    ] {
+        let (old, new) = [old, new]
+            .map(|q| format!("CREATE MATERIALIZED VIEW m AS {q}"))
+            .into();
+        assert_eq!(text(&old), new);
+        assert_eq!(
+            with(Outcome::NotRecognised, &old).len(),
+            usize::from(old.contains(";\r\n")),
+            "{old}"
+        );
+    }
+}
+
+#[test]
+fn a_private_table_is_not_made_visible() {
     let sql = "CREATE OR REFRESH PRIVATE MATERIALIZED VIEW a AS SELECT 1";
-    assert_eq!(text(sql), "CREATE MATERIALIZED VIEW a AS SELECT 1");
-    assert_eq!(with(Outcome::Different, sql), ["PRIVATE"]);
+    assert_eq!(text(sql), "CREATE PRIVATE MATERIALIZED VIEW a AS SELECT 1");
+    assert_eq!(with(Outcome::NotTranslated, sql), ["PRIVATE"]);
 }
 
 #[test]
@@ -170,7 +217,7 @@ fn apply_changes_becomes_a_flow_named_after_its_target() {
     let (text, entries) = convert(sql);
     assert_eq!(
         text,
-        "CREATE FLOW a AS AUTO CDC INTO s.a FROM STREAM(b) KEYS (id) APPLY AS DELETE WHEN op = 'd' SEQUENCE BY ts COLUMNS * EXCEPT (op) STORED AS SCD TYPE 1;"
+        "CREATE FLOW s_a AS AUTO CDC INTO s.a FROM STREAM(b) KEYS (id) APPLY AS DELETE WHEN op = 'd' SEQUENCE BY ts COLUMNS * EXCEPT (op) STORED AS SCD TYPE 1;"
     );
     assert_eq!(entries.len(), 1);
 }
@@ -191,6 +238,36 @@ fn change_flow_clauses_without_an_equal_stay() {
         text("CREATE STREAMING TABLE a FLOW AUTO CDC FROM b KEYS (id) SEQUENCE BY ts COLUMNS x, y"),
         "CREATE STREAMING TABLE a FLOW AUTO CDC FROM b KEYS (id) SEQUENCE BY ts COLUMNS (x, y)"
     );
+}
+
+#[test]
+fn a_change_flow_is_read_clause_by_clause() {
+    let sql = "APPLY CHANGES INTO `my s`.a FROM b KEYS (id) SEQUENCE BY ts COLUMNS source, keys, sequence STORED AS SCD TYPE 2 TRACK HISTORY ON x";
+    assert_eq!(
+        text(sql),
+        "CREATE FLOW `my s_a` AS AUTO CDC INTO `my s`.a FROM b KEYS (id) SEQUENCE BY ts COLUMNS (source, keys, sequence) STORED AS SCD TYPE 2 TRACK HISTORY ON x"
+    );
+    assert_eq!(
+        with(Outcome::NotTranslated, sql),
+        ["STORED AS SCD TYPE 2", "TRACK HISTORY ON x"]
+    );
+    let sql = "CREATE FLOW f AS AUTO CDC INTO a FROM (SELECT * FROM b WHERE columns > 1) KEYS (id) SEQUENCE BY ts";
+    assert_eq!(text(sql), sql);
+}
+
+#[test]
+fn a_mask_is_told_from_a_column_of_that_name() {
+    let sql = "CREATE STREAMING TABLE a (mask STRING, s STRUCT<mask: INT>)";
+    assert_eq!(with(Outcome::NotTranslated, sql), Vec::<String>::new());
+    let sql = "CREATE STREAMING TABLE a (x STRING MASK f)";
+    assert_eq!(with(Outcome::NotTranslated, sql), ["x STRING MASK f"]);
+}
+
+#[test]
+fn an_unknown_answer_to_a_violation_is_left() {
+    let sql = "CREATE STREAMING TABLE a (CONSTRAINT c EXPECT (x > 0) ON VIOLATION QUARANTINE ROW)";
+    assert_eq!(text(sql), sql);
+    assert_eq!(with(Outcome::NotRecognised, sql).len(), 1);
 }
 
 #[test]

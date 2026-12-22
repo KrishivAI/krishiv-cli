@@ -27,12 +27,16 @@ Two rules decide the outcome:
 | `dlt.read`, `dlt.read_stream` | `spark.read.table`, `spark.readStream.table` |
 | `apply_changes(...)` | `create_auto_cdc_flow(...)` with named arguments: the order differs in open Spark |
 | `CREATE OR REFRESH ...`, `CREATE LIVE TABLE`, `CREATE STREAMING LIVE TABLE` | `CREATE MATERIALIZED VIEW`, `CREATE STREAMING TABLE` |
-| `APPLY CHANGES INTO t` | `CREATE FLOW t AS AUTO CDC INTO t` |
-| `LIVE.` before a name | removed |
+| `APPLY CHANGES INTO s.t` | `CREATE FLOW s_t AS AUTO CDC INTO s.t` |
+| `LIVE.` before a table's name | removed; anywhere else it is left and reported |
 | An expectation that only warns | a check beside the pipeline |
 
 An expectation that drops rows or fails the update is not translated: a check only warns. Row filters, column masks,
-flows that run once, `IGNORE NULL UPDATES` and Auto Loader are not translated either.
+flows that run once, `IGNORE NULL UPDATES` and Auto Loader are not translated either. Nor are private and temporary
+tables: everyone who may read the schema would see them.
+
+A Python function becomes `table` when it reads a stream, and `materialized_view` when it does not. When the reader
+cannot tell, the report says so.
 
 The mapping follows the public Databricks documentation (read in December 2026) and Spark 4.3.0's grammar and
 `pyspark.pipelines`. `CREATE LIVE TABLE`, `CREATE LIVE VIEW` and `APPLY CHANGES INTO` are older forms that the current

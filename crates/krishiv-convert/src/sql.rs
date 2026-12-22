@@ -21,6 +21,10 @@ pub(crate) const AUTO_LOADER_NOTE: &str = "left as written: Auto Loader has no e
 pub(crate) const VIEW_CHECK_NOTE: &str =
     "left as written: a check needs a stored table. Move it to the table that reads this view";
 
+pub(crate) const PRIVATE_NOTE: &str = "left as written: a pipeline here has no private tables, so everyone who may read the schema would see this one. If they may, take this out";
+pub(crate) const LIVE_NOTE: &str =
+    "left as written: if this names a table of the pipeline, remove `LIVE.`";
+
 /// What to say of an expectation that drops rows or fails the update.
 pub(crate) fn hard_check_note(action: &str) -> String {
     format!(
@@ -65,15 +69,46 @@ pub(crate) fn convert(file: &str, source: &str) -> Converted {
     }
 }
 
-/// `sql` without the `LIVE.` prefix of its names, or `None` when it has none (or cannot be read).
-pub(crate) fn without_live(sql: &str) -> Option<String> {
-    let tokens = tokens(sql).ok()?;
+/// A query in a string, without the `LIVE.` prefix of its tables.
+pub(crate) struct WithoutLive {
+    /// The new text; `None` when nothing changes.
+    pub text: Option<String>,
+    /// Whether a `LIVE.` is left that may or may not name a table.
+    pub unsure: bool,
+}
+
+pub(crate) fn without_live(sql: &str) -> WithoutLive {
+    let Ok(tokens) = tokens(sql) else {
+        return WithoutLive {
+            text: None,
+            unsure: sql.to_ascii_lowercase().contains("live."),
+        };
+    };
+    let live = live_prefixes(sql, &tokens);
     let mut edits = Edits::default();
-    let found = live_prefixes(sql, &tokens);
-    for range in &found {
+    for range in &live.prefixes {
         edits.delete(range.clone());
     }
-    (!found.is_empty()).then(|| edits.apply(sql))
+    WithoutLive {
+        text: (!live.prefixes.is_empty()).then(|| edits.apply(sql)),
+        unsure: !live.unsure.is_empty(),
+    }
+}
+
+/// Whether a column of this list has a mask: `name TYPE MASK function`. A column or field may be called `mask`.
+pub(crate) fn has_mask(columns: &str) -> bool {
+    tokens(columns).map_or_else(
+        |_| columns.to_ascii_lowercase().contains("mask"),
+        |tokens| (0..tokens.len()).any(|i| is_mask(columns, &tokens, i)),
+    )
+}
+
+fn is_mask(source: &str, tokens: &[Token], at: usize) -> bool {
+    tokens.get(at).is_some_and(|t| word(source, t, "MASK"))
+        && at
+            .checked_sub(1)
+            .and_then(|i| tokens.get(i))
+            .is_some_and(|t| !matches!(t.kind, Kind::Symbol(b'(' | b',' | b'<')))
 }
 
 /// Whether the query reads a stream: `STREAM(t)` or `STREAM t`.
@@ -95,13 +130,145 @@ fn word(source: &str, token: &Token, expected: &str) -> bool {
             .is_some_and(|w| w.eq_ignore_ascii_case(expected))
 }
 
-fn live_prefixes(source: &str, tokens: &[Token]) -> Vec<Range<usize>> {
-    let dot = |t: Option<&Token>| t.is_some_and(|t| t.kind == Kind::Symbol(b'.'));
-    (0..tokens.len())
-        .filter(|&i| word(source, &tokens[i], "LIVE"))
-        .filter(|&i| dot(tokens.get(i + 1)) && !(i > 0 && dot(tokens.get(i - 1))))
-        .filter_map(|i| Some(tokens[i].range.start..tokens.get(i + 2)?.range.start))
-        .collect()
+/// The `LIVE.` prefixes of a statement.
+#[derive(Default)]
+struct Live {
+    /// Prefixes of table names, up to the name.
+    prefixes: Vec<Range<usize>>,
+    /// The tokens of the others, when nothing in the statement is called `live`.
+    unsure: Vec<usize>,
+}
+
+/// One level of brackets, while looking for table names.
+#[derive(Default, Clone, Copy)]
+struct Level {
+    /// In a list of tables, where a comma starts the next one.
+    tables: bool,
+    /// A `SELECT` stands at this level.
+    select: bool,
+}
+
+/// Finds `LIVE.` where a table's name stands. Elsewhere `live` can be an alias, a common table expression or a
+/// column, and its text is the user's.
+fn live_prefixes(source: &str, tokens: &[Token]) -> Live {
+    const TABLE_NEXT: [&str; 7] = [
+        "JOIN",
+        "INTO",
+        "STREAM",
+        "TABLE",
+        "VIEW",
+        "FLOW",
+        "REFERENCES",
+    ];
+    const LIST_ENDS: [&str; 21] = [
+        "WHERE",
+        "GROUP",
+        "HAVING",
+        "ORDER",
+        "SORT",
+        "CLUSTER",
+        "DISTRIBUTE",
+        "WINDOW",
+        "LIMIT",
+        "OFFSET",
+        "QUALIFY",
+        "VALUES",
+        "SET",
+        "KEYS",
+        "SEQUENCE",
+        "COLUMNS",
+        "APPLY",
+        "STORED",
+        "TRACK",
+        "IGNORE",
+        "TBLPROPERTIES",
+    ];
+    let is = |at: Option<usize>, expected: &str| {
+        at.and_then(|i| tokens.get(i))
+            .is_some_and(|t| word(source, t, expected))
+    };
+    let symbol = |at: Option<usize>, symbol: u8| {
+        at.and_then(|i| tokens.get(i))
+            .is_some_and(|t| t.kind == Kind::Symbol(symbol))
+    };
+    let mut live = Live::default();
+    let mut others = Vec::new();
+    let mut names = Vec::new();
+    let mut declared = false;
+    let mut outer = Vec::new();
+    let mut level = Level::default();
+    // Whether the next token stands where a table's name does.
+    let mut table = false;
+    for (i, token) in tokens.iter().enumerate() {
+        let here = std::mem::take(&mut table);
+        let before = i.checked_sub(1);
+        match token.kind {
+            Kind::Symbol(b'(') => {
+                table = here || is(before, "STREAM") || is(before, "TABLE");
+                outer.push(level);
+                level = Level {
+                    tables: table,
+                    select: false,
+                };
+            }
+            Kind::Symbol(b')') => level = outer.pop().unwrap_or_default(),
+            Kind::Symbol(b',') => table = level.tables,
+            // `|>` starts the next step of a query.
+            Kind::Symbol(b'|') => level.tables = false,
+            Kind::Word if symbol(before, b'.') => {}
+            Kind::Word if word(source, token, "LIVE") => {
+                if !symbol(Some(i + 1), b'.') {
+                    declared |= !is(Some(i + 1), "TABLE") && !is(Some(i + 1), "VIEW");
+                } else if let Some(name) = tokens.get(i + 2) {
+                    let prefix = token.range.start..name.range.start;
+                    let name = source.get(name.range.clone()).unwrap_or_default();
+                    if here {
+                        live.prefixes.push(prefix);
+                        names.push(name);
+                    } else {
+                        others.push((i, prefix, name));
+                    }
+                }
+            }
+            Kind::Word if word(source, token, "SELECT") => {
+                level = Level {
+                    tables: false,
+                    select: true,
+                };
+            }
+            Kind::Word if word(source, token, "FROM") => {
+                // Not `a IS DISTINCT FROM b`, `extract(YEAR FROM a)` or `trim(BOTH FROM a)`.
+                let query = outer.is_empty() || level.select || symbol(before, b'(');
+                if query && !is(before, "DISTINCT") {
+                    table = true;
+                    level.tables = true;
+                }
+            }
+            Kind::Word if TABLE_NEXT.iter().any(|w| word(source, token, w)) => {
+                table = true;
+                level.tables |= word(source, token, "JOIN");
+            }
+            // `IF NOT EXISTS name`
+            Kind::Word if word(source, token, "EXISTS") => {
+                table = is(before, "NOT") && is(i.checked_sub(2), "IF");
+            }
+            Kind::Word if LIST_ENDS.iter().any(|w| word(source, token, w)) => {
+                level.tables = false;
+            }
+            _ => {}
+        }
+    }
+    if !declared {
+        for (at, prefix, name) in others {
+            // `SELECT LIVE.t.a FROM LIVE.t`
+            if names.iter().any(|n| n.eq_ignore_ascii_case(name)) {
+                live.prefixes.push(prefix);
+            } else {
+                live.unsure.push(at);
+            }
+        }
+    }
+    live
 }
 
 /// The text of a `'...'` or `"..."` token.
@@ -241,8 +408,8 @@ impl Statement<'_, '_> {
 
     fn convert(&mut self) {
         let live = live_prefixes(self.source, self.tokens);
-        for range in &live {
-            self.edits.delete(range.clone());
+        for range in live.prefixes {
+            self.edits.delete(range);
         }
         if self.is(0, "CREATE") {
             self.create();
@@ -254,6 +421,10 @@ impl Statement<'_, '_> {
             self.unsupported();
         }
         self.sources();
+        for at in live.unsure {
+            let end = self.after_name(at);
+            self.note(at, end, Outcome::NotRecognised, LIVE_NOTE);
+        }
     }
 
     fn unsupported(&mut self) {
@@ -317,15 +488,11 @@ impl Statement<'_, '_> {
             let range = self.range(kind, kind + words);
             self.edits.replace(range, now);
         }
-        if private < kind && (dataset != Dataset::View || now.is_some()) {
-            self.cut(private, kind);
-            if dataset != Dataset::View {
-                self.note(
-                    private,
-                    kind,
-                    Outcome::Different,
-                    "removed: the table is a normal table of the pipeline's schema, and who may read the schema can see it",
-                );
+        if private < kind {
+            if dataset == Dataset::View && now.is_some() {
+                self.cut(private, kind);
+            } else if dataset != Dataset::View || self.is(private, "PRIVATE") {
+                self.note(private, kind, Outcome::NotTranslated, PRIVATE_NOTE);
             }
         }
         at = after;
@@ -348,7 +515,7 @@ impl Statement<'_, '_> {
                 }
                 continue;
             }
-            if item.clone().any(|i| self.is(i, "MASK")) {
+            if item.clone().any(|i| is_mask(self.source, self.tokens, i)) {
                 self.note(
                     item.start,
                     item.end,
@@ -393,8 +560,16 @@ impl Statement<'_, '_> {
         if after < item.end {
             let action = if self.are(after, "ON VIOLATION DROP ROW") {
                 "drop the row"
-            } else {
+            } else if self.are(after, "ON VIOLATION FAIL UPDATE") {
                 "fail the update"
+            } else {
+                self.note(
+                    item.start,
+                    item.end,
+                    Outcome::NotRecognised,
+                    "left as written: only `DROP ROW` and `FAIL UPDATE` are known after `ON VIOLATION`",
+                );
+                return false;
             };
             let note = hard_check_note(action);
             self.note(item.start, item.end, Outcome::NotTranslated, &note);
@@ -574,7 +749,7 @@ impl Statement<'_, '_> {
     /// The older `APPLY CHANGES INTO target FROM ...`: a flow named after its target.
     fn apply_changes(&mut self) {
         let after = self.after_name(3);
-        let flow = self.text(after.saturating_sub(1), after).to_owned();
+        let flow = self.flow_name(3, after);
         self.note(0, after, Outcome::Translated, "");
         let range = self.range(0, 3);
         self.edits
@@ -582,21 +757,44 @@ impl Statement<'_, '_> {
         self.change_flow(after);
     }
 
+    /// A name for the flow into the table named at `from..to`. It has every part of the table's name, so that
+    /// `a.t` and `b.t` get two flows.
+    fn flow_name(&self, from: usize, to: usize) -> String {
+        let name = self.name(from, to);
+        let plain = |c: char| c.is_ascii_alphanumeric() || c == '_' || c == '.';
+        if name.chars().all(plain) {
+            name.replace('.', "_")
+        } else {
+            let parts: Vec<_> = tokens(&name)
+                .unwrap_or_default()
+                .into_iter()
+                .filter(|t| t.kind != Kind::Symbol(b'.'))
+                .filter_map(|t| name.get(t.range))
+                .map(|part| part.trim_matches('`'))
+                .collect();
+            format!("`{}`", parts.join("_"))
+        }
+    }
+
     /// The clauses of a change flow, from `at` on.
     fn change_flow(&mut self, at: usize) {
-        const ENDS: [&str; 9] = [
-            "APPLY", "SEQUENCE", "COLUMNS", "STORED", "TRACK", "IGNORE", "SYSTEM", "KEYS", "FROM",
-        ];
         let mut i = at;
+        if self.is(i, "ONCE") {
+            self.note(
+                i,
+                i + 1,
+                Outcome::NotTranslated,
+                "left as written: a flow that runs once has no equal. Load the old data in a separate job",
+            );
+            i += 1;
+        }
+        if self.is(i, "INTO") {
+            i = self.after_name(i + 1);
+        }
+        i = self.next_clause(i);
         while i < self.tokens.len() {
-            let end = (i + 1..self.tokens.len())
-                .find(|&j| ENDS.iter().any(|w| self.is(j, w)) && !self.symbol(j - 1, b'.'))
-                .unwrap_or(self.tokens.len());
-            let refused = if self.is(i, "ONCE") {
-                Some(
-                    "left as written: a flow that runs once has no equal. Load the old data in a separate job",
-                )
-            } else if self.are(i, "IGNORE NULL UPDATES") {
+            let end = self.next_clause(i + 1);
+            let refused = if self.are(i, "IGNORE NULL UPDATES") {
                 Some(
                     "left as written: without it, a null in a change would overwrite the stored value. Fill the nulls in the source query",
                 )
@@ -608,7 +806,7 @@ impl Statement<'_, '_> {
                 Some("left as written: only `SEQUENCE BY` has an equal")
             } else if self.are(i, "COLUMNS TO UPDATE") {
                 Some("left as written: each change must carry the whole row")
-            } else if self.are(i, "STORED AS SCD TYPE 2") {
+            } else if self.are(i, "STORED AS SCD TYPE 2") || self.are(i, "TRACK HISTORY") {
                 Some(HISTORY_NOTE)
             } else if self.are(i, "STORED AS BITEMPORAL") {
                 Some("left as written: there are no bitemporal tables")
@@ -616,30 +814,44 @@ impl Statement<'_, '_> {
                 None
             };
             if let Some(note) = refused {
-                let end = if self.is(i, "ONCE") { i + 1 } else { end };
                 self.note(i, end, Outcome::NotTranslated, note);
             } else if self.is(i, "COLUMNS")
                 && !self.symbol(i + 1, b'(')
                 && !self.symbol(i + 1, b'*')
             {
-                // Spark needs the brackets.
-                let list = self.range(i + 1, end);
+                // Spark needs the brackets. The columns may be called like a clause.
+                let mut after = self.after_name(i + 1);
+                while self.symbol(after, b',') {
+                    after = self.after_name(after + 1);
+                }
+                let list = self.range(i + 1, after);
                 self.edits.insert(list.start, "(");
                 self.edits.insert(list.end, ")");
+                i = self.next_clause(after);
+                continue;
             }
-            // A bracketed condition or query is skipped whole: its words are not clauses.
-            i = (i..end)
-                .find(|&j| self.symbol(j, b'('))
-                .map_or(end, |open| {
-                    self.next_clause(self.after_bracket(open), &ENDS)
-                });
+            i = end;
         }
     }
 
-    fn next_clause(&self, from: usize, ends: &[&str]) -> usize {
-        (from..self.tokens.len())
-            .find(|&j| ends.iter().any(|w| self.is(j, w)))
-            .unwrap_or(self.tokens.len())
+    /// Where the next clause of a change flow starts, from `at` on. A bracketed condition or query is skipped:
+    /// its words are not clauses.
+    fn next_clause(&self, mut at: usize) -> usize {
+        const CLAUSES: [&str; 9] = [
+            "APPLY", "SEQUENCE", "COLUMNS", "STORED", "TRACK", "IGNORE", "SYSTEM", "KEYS", "FROM",
+        ];
+        while at < self.tokens.len() {
+            if self.symbol(at, b'(') {
+                at = self.after_bracket(at);
+            } else if self.symbol(at, b'.') {
+                at += 2;
+            } else if CLAUSES.iter().any(|w| self.is(at, w)) {
+                return at;
+            } else {
+                at += 1;
+            }
+        }
+        self.tokens.len()
     }
 }
 

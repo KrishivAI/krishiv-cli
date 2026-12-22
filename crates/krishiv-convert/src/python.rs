@@ -116,6 +116,19 @@ impl Api {
     }
 }
 
+/// What code reads. Of several reads the greatest counts.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Reads {
+    Nothing,
+    Batch,
+    /// A function that is defined more than once, with different reads.
+    Unsure,
+    Stream,
+}
+
+/// The bodies of the file's functions. A name may be defined more than once.
+type Bodies = BTreeMap<String, Vec<Range<usize>>>;
+
 /// How the file names the module.
 #[derive(Default)]
 struct Imports {
@@ -154,7 +167,7 @@ struct Function {
     decorators: Range<usize>,
     /// The dataset's name, when it is written out.
     dataset: Option<String>,
-    streams: Option<bool>,
+    reads: Reads,
     view: bool,
 }
 
@@ -536,10 +549,7 @@ impl File<'_> {
                 .map(|i| self.word(i + 1).to_owned())
                 .unwrap_or_default();
             let dataset = if self.symbol(used.tokens.end, b'(') {
-                self.arguments(used.tokens.end)
-                    .iter()
-                    .find(|a| a.name == "name")
-                    .map_or(Some(own), |a| self.literal(&a.value))
+                self.dataset(used.api, &self.arguments(used.tokens.end), Some(own))
             } else {
                 Some(own)
             };
@@ -547,11 +557,23 @@ impl File<'_> {
             functions.push(Function {
                 decorators,
                 dataset,
-                streams: self.streams(&body, &bodies, uses, &mut Vec::new()),
+                reads: self.reads(&body, &bodies, uses, &mut Vec::new()),
                 view: used.api == Api::View,
             });
         }
         functions
+    }
+
+    /// The name of the dataset that a call defines; `own` when it names none. `None` when the name is computed.
+    fn dataset(&self, api: Api, arguments: &[Argument], own: Option<String>) -> Option<String> {
+        if let Some(argument) = arguments.iter().find(|a| a.name == "name") {
+            return self.literal(&argument.value);
+        }
+        match arguments.first().filter(|a| a.name.is_empty()) {
+            // The first argument of an append flow is its target, and the flow's name is no dataset.
+            Some(first) if api != Api::Append => self.literal(&first.value),
+            _ => own,
+        }
     }
 
     /// The tokens of the body of the `def` at line `at`.
@@ -570,64 +592,66 @@ impl File<'_> {
         def.tokens.start + 2..end.tokens.end
     }
 
-    /// The body of each function of the file, by name.
-    fn bodies(&self) -> BTreeMap<String, Range<usize>> {
-        let mut bodies = BTreeMap::new();
+    /// The bodies of the functions of the file, by name.
+    fn bodies(&self) -> Bodies {
+        let mut bodies = Bodies::new();
         for (at, line) in self.lines.iter().enumerate() {
             if self.word(line.tokens.start) == "def" {
-                bodies.insert(self.word(line.tokens.start + 1).to_owned(), self.body(at));
+                bodies
+                    .entry(self.word(line.tokens.start + 1).to_owned())
+                    .or_default()
+                    .push(self.body(at));
             }
         }
         bodies
     }
 
-    /// Whether code reads a stream, in itself or in the file's functions it calls. `None`: it reads nothing known.
-    fn streams<'b>(
+    /// What code reads, in itself or in the file's functions it calls.
+    fn reads<'b>(
         &self,
         body: &Range<usize>,
-        bodies: &'b BTreeMap<String, Range<usize>>,
+        bodies: &'b Bodies,
         uses: &[Use],
         seen: &mut Vec<&'b str>,
-    ) -> Option<bool> {
-        let mut found = None;
+    ) -> Reads {
+        let mut found = Reads::Nothing;
         for i in body.clone() {
             // A read of the module may have been imported under any name.
-            if let Some(Api::Read { stream }) =
-                uses.iter().find(|u| u.tokens.start == i).map(|u| u.api)
-            {
-                if stream {
-                    return Some(true);
+            let used = uses.iter().find(|u| u.tokens.start == i).map(|u| u.api);
+            let here = match (used, self.tokens.get(i).map(|t| &t.kind)) {
+                (Some(Api::Read { stream: true }), _) => Reads::Stream,
+                (Some(Api::Read { stream: false }), _) => Reads::Batch,
+                (_, Some(Kind::Text { body, .. }))
+                    if sql::reads_stream(self.source.get(body.clone()).unwrap_or_default()) =>
+                {
+                    Reads::Stream
                 }
-                found = Some(false);
-                continue;
-            }
-            match self.tokens.get(i).map(|t| &t.kind) {
-                Some(Kind::Text { body, .. }) => {
-                    if sql::reads_stream(self.source.get(body.clone()).unwrap_or_default()) {
-                        return Some(true);
-                    }
-                }
-                Some(Kind::Name) => match self.word(i) {
-                    "readStream" | "read_stream" => return Some(true),
+                (_, Some(Kind::Name)) => match self.word(i) {
+                    "readStream" | "read_stream" => Reads::Stream,
                     "read" | "table" | "sql" | "createDataFrame" | "range" if self.after_dot(i) => {
-                        found = Some(false);
+                        Reads::Batch
                     }
-                    name => {
-                        if let Some((name, inner)) = bodies.get_key_value(name)
-                            && self.symbol(i + 1, b'(')
-                            && !seen.contains(&name.as_str())
+                    name => match bodies.get_key_value(name) {
+                        Some((name, inner))
+                            if self.symbol(i + 1, b'(') && !seen.contains(&name.as_str()) =>
                         {
                             seen.push(name);
-                            match self.streams(inner, bodies, uses, seen) {
-                                Some(true) => return Some(true),
-                                Some(false) => found = Some(false),
-                                None => {}
+                            let mut each: Vec<_> = inner
+                                .iter()
+                                .map(|body| self.reads(body, bodies, uses, seen))
+                                .collect();
+                            each.dedup();
+                            match each.as_slice() {
+                                [one] => *one,
+                                _ => Reads::Unsure,
                             }
                         }
-                    }
+                        _ => Reads::Nothing,
+                    },
                 },
-                _ => {}
-            }
+                _ => Reads::Nothing,
+            };
+            found = found.max(here);
         }
         found
     }
@@ -645,7 +669,7 @@ impl File<'_> {
             return self.read(used, call, stream);
         }
         // A batch table of the older module has another name; in the newer one `table` already means a stream.
-        let streams = !imports.old || function.is_none_or(|f| f.streams == Some(true));
+        let streams = !imports.old || function.is_none_or(|f| f.reads == Reads::Stream);
         let name = used.api.new_name(&used.name, streams).to_owned();
         let module = imports
             .modules
@@ -668,11 +692,17 @@ impl File<'_> {
             Api::Expect { all, action } => {
                 return self.expectation(&whole, call, all, action, function);
             }
-            Api::Table if function.is_some_and(|f| f.streams.is_none()) && imports.old => self.note(
-                &whole,
-                Outcome::Different,
-                "made a materialized view, because no stream was found in the function. If it does read a stream, write `table` instead",
-            ),
+            Api::Table
+                if imports.old
+                    && function
+                        .is_some_and(|f| matches!(f.reads, Reads::Nothing | Reads::Unsure)) =>
+            {
+                self.note(
+                    &whole,
+                    Outcome::NotRecognised,
+                    "made a materialized view, because no stream was found in the function. If it does read a stream, write `table` instead: until then the pipeline is refused",
+                );
+            }
             _ if call.is_none() && !used.decorator => {
                 return self.note(
                     &whole,
@@ -736,12 +766,18 @@ impl File<'_> {
         };
         self.note(whole, Outcome::Different, sql::WARN_NOTE);
         self.add_checks(&dataset, conditions);
-        // The decorator's whole line goes, with its `@`.
+        // The decorator goes with its `@`, and its whole line when nothing else is on it.
         let mut range = self.range(&(whole.start - 1..whole.end));
         let before = self.source.get(..range.start).unwrap_or_default();
-        range.start = before.rfind('\n').map_or(0, |i| i + 1);
         let after = self.source.get(range.end..).unwrap_or_default();
-        range.end += after.find('\n').map_or(after.len(), |i| i + 1);
+        let line = after.find('\n').map_or(after.len(), |i| i + 1);
+        let rest = after.get(..line).unwrap_or_default();
+        if rest.trim().is_empty() {
+            range.start = before.rfind('\n').map_or(0, |i| i + 1);
+            range.end += line;
+        } else {
+            range.end += rest.len() - rest.trim_start().len();
+        }
         self.edits.delete(range);
     }
 
@@ -765,11 +801,7 @@ impl File<'_> {
     /// The arguments of a dataset, flow or sink.
     fn parameters(&mut self, api: Api, open: usize) {
         let arguments = self.arguments(open);
-        let dataset = arguments
-            .iter()
-            .find(|a| a.name == "name")
-            .or(arguments.first().filter(|a| a.name.is_empty()))
-            .and_then(|a| self.literal(&a.value));
+        let dataset = self.dataset(api, &arguments, None);
         let mut gone = Vec::new();
         for (index, argument) in arguments.iter().enumerate() {
             let mut name = argument.name.clone();
@@ -779,6 +811,12 @@ impl File<'_> {
                     Api::Cdc => &CDC_ORDER,
                     Api::Append => &["target", "name"],
                     Api::StreamingTable | Api::Sink => &["name", "format", "options"],
+                    // Spark's first parameter is the function, so a name has to be named.
+                    Api::Table | Api::MaterializedView | Api::View
+                        if self.literal(&argument.value).is_some() =>
+                    {
+                        &["name"]
+                    }
                     _ => &[],
                 };
                 let Some(expected) = order
@@ -789,7 +827,7 @@ impl File<'_> {
                     continue;
                 };
                 name = (*expected).to_owned();
-                named = matches!(api, Api::Cdc | Api::Append);
+                named = !matches!(api, Api::StreamingTable | Api::Sink);
             }
             if self.parameter(api, &name, argument, dataset.as_deref()) {
                 gone.push(index);
@@ -859,16 +897,13 @@ impl File<'_> {
                 self,
                 "removed: the engine chooses between an incremental and a full refresh",
             ),
-            "private" | "temporary" => removed(
-                self,
-                "removed: the table is a normal table of the pipeline's schema, and who may read the schema can see it",
-            ),
+            "private" | "temporary" => refused(self, sql::PRIVATE_NOTE),
             "comment" if api == Api::Append => removed(self, "removed: a flow has no comment"),
             "row_filter" => refused(
                 self,
                 "left as written: a row filter cannot be declared in a pipeline file. Set it on the table in the catalog before anyone reads the table, then remove the argument",
             ),
-            "schema" if self.text(&argument.value).to_uppercase().contains(" MASK ") => refused(
+            "schema" if self.masked(&argument.value) => refused(
                 self,
                 "left as written: a column mask cannot be declared in a pipeline file. Set it on the table in the catalog before anyone reads the table, then remove it from the schema",
             ),
@@ -917,6 +952,14 @@ impl File<'_> {
                 false
             }
         }
+    }
+
+    /// Whether a schema has a column mask.
+    fn masked(&self, schema: &Range<usize>) -> bool {
+        self.literal(schema).map_or_else(
+            || self.text(schema).to_uppercase().contains(" MASK "),
+            |columns| sql::has_mask(&columns),
+        )
     }
 
     fn table_properties(&mut self, argument: &Argument) {
@@ -985,10 +1028,26 @@ impl File<'_> {
             };
             let table = names.contains(&i) || matches!(called, "table" | "read" | "read_stream");
             if table || called == "sql" {
-                if let Some(new) = sql::without_live(&text) {
+                // A table's name alone, or a query.
+                let live = if table {
+                    let prefixed = text
+                        .get(..5)
+                        .is_some_and(|p| p.eq_ignore_ascii_case("live."));
+                    sql::WithoutLive {
+                        text: text.get(5..).filter(|_| prefixed).map(str::to_owned),
+                        unsure: false,
+                    }
+                } else {
+                    sql::without_live(&text)
+                };
+                let changed = live.text.is_some();
+                if let Some(new) = live.text {
                     self.edits.replace(body, new);
                     self.note(&(i..i + 1), Outcome::Translated, "");
-                } else if table && !formatted && text.matches('.').count() == 2 {
+                }
+                if live.unsure {
+                    self.note(&(i..i + 1), Outcome::NotRecognised, sql::LIVE_NOTE);
+                } else if !changed && table && !formatted && text.matches('.').count() == 2 {
                     self.note(
                         &(i..i + 1),
                         Outcome::Different,
@@ -996,11 +1055,7 @@ impl File<'_> {
                     );
                 }
             } else if text.contains("LIVE.") {
-                self.note(
-                    &(i..i + 1),
-                    Outcome::NotRecognised,
-                    "left as written: if this names a table of the pipeline, remove `LIVE.`",
-                );
+                self.note(&(i..i + 1), Outcome::NotRecognised, sql::LIVE_NOTE);
             } else if called == "format" && text == "cloudFiles" {
                 self.note(
                     &(open - 1..i + 2),
