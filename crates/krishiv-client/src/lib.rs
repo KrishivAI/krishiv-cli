@@ -15,21 +15,35 @@ pub(crate) mod token_store;
 #[cfg(feature = "commands")]
 pub(crate) mod account;
 #[cfg(feature = "commands")]
+pub(crate) mod agent;
+#[cfg(feature = "commands")]
+pub(crate) mod approvals;
+#[cfg(feature = "commands")]
 pub(crate) mod login;
 #[cfg(feature = "commands")]
+pub(crate) mod mcp;
+#[cfg(feature = "commands")]
 pub(crate) mod platform;
+#[cfg(feature = "commands")]
+pub(crate) mod session;
 #[cfg(feature = "commands")]
 pub(crate) mod sql;
 
 #[cfg(test)]
 #[cfg(feature = "commands")]
 mod fake;
+#[cfg(test)]
+#[cfg(feature = "commands")]
+mod testing;
 
 /// The commands of the `krishiv` binary, with their clap arguments; each `run` returns the process exit code.
 #[cfg(feature = "commands")]
 pub mod commands {
     pub use crate::account::{LogoutArgs, WhoamiArgs, run_logout, run_whoami};
+    pub use crate::agent::{AgentArgs, run_agent};
+    pub use crate::approvals::{ApprovalsArgs, run_approvals};
     pub use crate::login::{LoginArgs, run_login};
+    pub use crate::mcp::{McpArgs, run_mcp};
     pub use crate::platform::{InitArgs, PlatformArgs, PlatformCommand, run_platform};
     pub use crate::sql::{Format, SqlArgs, run_sql};
 }

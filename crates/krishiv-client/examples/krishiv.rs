@@ -5,8 +5,8 @@
 
 use clap::{Parser, Subcommand};
 use krishiv_client::commands::{
-    LoginArgs, LogoutArgs, PlatformArgs, SqlArgs, WhoamiArgs, run_login, run_logout, run_platform,
-    run_sql, run_whoami,
+    AgentArgs, ApprovalsArgs, LoginArgs, LogoutArgs, McpArgs, PlatformArgs, SqlArgs, WhoamiArgs,
+    run_agent, run_approvals, run_login, run_logout, run_mcp, run_platform, run_sql, run_whoami,
 };
 
 /// The Krishiv command line (example build).
@@ -29,6 +29,12 @@ enum Command {
     Sql(SqlArgs),
     /// Manage a platform installed on this machine.
     Platform(PlatformArgs),
+    /// Manage agents: identities that AI tools sign in as.
+    Agent(AgentArgs),
+    /// Connect an MCP client to a workspace.
+    Mcp(McpArgs),
+    /// Decide what agents have proposed.
+    Approvals(ApprovalsArgs),
 }
 
 fn main() {
@@ -39,6 +45,9 @@ fn main() {
         Command::Logout(args) => run_logout(args),
         Command::Sql(args) => run_sql(args),
         Command::Platform(args) => run_platform(args),
+        Command::Agent(args) => run_agent(args),
+        Command::Mcp(args) => run_mcp(args),
+        Command::Approvals(args) => run_approvals(args),
     };
     std::process::exit(code);
 }
