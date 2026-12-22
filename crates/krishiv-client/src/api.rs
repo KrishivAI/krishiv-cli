@@ -50,6 +50,9 @@ pub(crate) enum PlatformError {
     /// A statement ran and failed (or was cancelled): the engine's or the platform's error.
     #[error("{0}")]
     Statement(Box<StatementError>),
+    /// SIGINT or SIGTERM ended the command after it cancelled what it had started.
+    #[error("interrupted")]
+    Interrupted,
     /// Anything else (stdin unreadable, an answer missing a field).
     #[error("{0}")]
     Other(String),
@@ -98,12 +101,14 @@ impl PlatformError {
                 429 => EXIT_NOT_RUN,
                 _ => EXIT_FAILED,
             },
+            Self::Interrupted => crate::platform::EXIT_INTERRUPTED,
             Self::Store(_) | Self::Http(_) | Self::Statement(_) | Self::Other(_) => EXIT_FAILED,
         }
     }
 
     /// The `--json` form of the error (one object, for stderr):
     /// `{"error": {"code", "class", "sqlstate", "message", "hint", "request_id"}}`; a field nobody knows is null.
+    /// `sql` adds `statement`, the statement's id, once the platform accepted it.
     pub(crate) fn to_json(&self) -> Value {
         let (code, class, sqlstate, message, hint, request_id) = match self {
             Self::Api(e) => (
@@ -129,6 +134,7 @@ impl PlatformError {
                     Self::Auth(_) => "unauthenticated",
                     Self::NotFound(_) => "not_found",
                     Self::Http(_) => "unreachable",
+                    Self::Interrupted => "interrupted",
                     _ => "failed",
                 };
                 (

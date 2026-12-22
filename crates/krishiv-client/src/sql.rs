@@ -116,18 +116,11 @@ pub(crate) struct SqlIo<'a> {
     pub(crate) pause: &'a mut dyn FnMut(Duration),
     /// The statement's id once the platform accepted it, so a later failure can name it.
     pub(crate) statement: Option<String>,
-    /// The statement a SIGINT or SIGTERM cancels: set once the platform accepted it, cleared when it ended.
-    pub(crate) running: &'a Mutex<Option<Running>>,
+    /// What a SIGINT or SIGTERM acts on.
+    pub(crate) running: &'a Mutex<Slot>,
 }
 
 /// A statement the platform accepted and that has not ended: what `:cancel` needs.
-#[cfg_attr(
-    all(not(unix), not(test)),
-    expect(
-        dead_code,
-        reason = "only the Unix signal thread cancels; Windows Ctrl-C ends the process"
-    )
-)]
 #[derive(Clone)]
 pub(crate) struct Running {
     client: Client,
@@ -137,28 +130,38 @@ pub(crate) struct Running {
     token: String,
 }
 
+/// Where the statement of a `krishiv sql --compute` is, as far as a signal cares.
+#[derive(Default)]
+pub(crate) enum Slot {
+    /// Nothing to cancel: a signal only ends the process.
+    #[default]
+    Idle,
+    /// The statement is being sent and its id is not known yet. The first signal is kept until it is.
+    Submitting {
+        /// Whether a signal arrived meanwhile.
+        interrupted: bool,
+    },
+    /// The platform accepted it and it has not ended.
+    Running(Running),
+    /// The signal thread is cancelling it and then ends the process.
+    #[cfg_attr(
+        all(not(unix), not(test)),
+        expect(
+            dead_code,
+            reason = "only the Unix signal thread cancels; Windows Ctrl-C ends the process"
+        )
+    )]
+    Cancelling,
+}
+
 /// The statement of this process's `krishiv sql --compute`, for the signal thread.
-static RUNNING: Mutex<Option<Running>> = Mutex::new(None);
+static RUNNING: Mutex<Slot> = Mutex::new(Slot::Idle);
 
 /// The time the cancel request may take before the process ends anyway.
-#[cfg_attr(
-    all(not(unix), not(test)),
-    expect(
-        dead_code,
-        reason = "only the Unix signal thread cancels; Windows Ctrl-C ends the process"
-    )
-)]
 const CANCEL_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Sends `POST .../statements/{id}:cancel` once and says on `err` what came of it. Its failure changes nothing:
 /// the process ends with 130 either way.
-#[cfg_attr(
-    all(not(unix), not(test)),
-    expect(
-        dead_code,
-        reason = "only the Unix signal thread cancels; Windows Ctrl-C ends the process"
-    )
-)]
 fn cancel(running: &Running, err: &mut dyn Write) {
     let client = running.client.clone().with_timeout(CANCEL_TIMEOUT);
     let url = format!("{}:cancel", running.path);
@@ -169,6 +172,56 @@ fn cancel(running: &Running, err: &mut dyn Write) {
     };
     // A closed stderr leaves only the exit code.
     let _ = writeln!(err, "interrupted; statement {}: {outcome}", running.id);
+}
+
+/// What the signal thread does for one SIGINT or SIGTERM; whether the process ends now. While the statement is
+/// being sent, the first signal waits for the id (see [`accept`]) and a second one ends the process without a
+/// cancel.
+#[cfg_attr(
+    all(not(unix), not(test)),
+    expect(
+        dead_code,
+        reason = "only the Unix signal thread cancels; Windows Ctrl-C ends the process"
+    )
+)]
+fn on_signal(slot: &Mutex<Slot>, err: &mut dyn Write) -> bool {
+    let Ok(mut state) = slot.lock() else {
+        return true;
+    };
+    match std::mem::replace(&mut *state, Slot::Cancelling) {
+        Slot::Running(running) => {
+            drop(state);
+            cancel(&running, err);
+            true
+        }
+        Slot::Submitting { interrupted: false } => {
+            *state = Slot::Submitting { interrupted: true };
+            // A closed stderr changes nothing about the cancel.
+            let _ = writeln!(
+                err,
+                "interrupted; waiting for the statement's id to cancel it (interrupt again to exit now)"
+            );
+            false
+        }
+        Slot::Idle | Slot::Submitting { interrupted: true } | Slot::Cancelling => true,
+    }
+}
+
+/// The platform accepted the statement: a later signal cancels it. A signal that arrived while it was being
+/// sent cancels it here.
+fn accept(slot: &Mutex<Slot>, running: Running, err: &mut dyn Write) -> Result<(), PlatformError> {
+    if was_interrupted(slot) {
+        cancel(&running, err);
+        return Err(PlatformError::Interrupted);
+    }
+    set_slot(slot, Slot::Running(running));
+    Ok(())
+}
+
+/// Whether a signal arrived while the statement was being sent.
+fn was_interrupted(slot: &Mutex<Slot>) -> bool {
+    slot.lock()
+        .is_ok_and(|s| matches!(*s, Slot::Submitting { interrupted: true }))
 }
 
 /// From the first call on, a SIGINT or SIGTERM cancels the running statement (if any) and ends the process
@@ -185,12 +238,11 @@ fn cancel_on_interrupt() {
                 return;
             };
             std::thread::spawn(move || {
-                if signals.forever().next().is_some() {
-                    let running = RUNNING.lock().ok().and_then(|mut r| r.take());
-                    if let Some(running) = running {
-                        cancel(&running, &mut std::io::stderr().lock());
+                for _ in signals.forever() {
+                    // Unlocked stderr: the main thread must never make this thread wait.
+                    if on_signal(&RUNNING, &mut std::io::stderr()) {
+                        std::process::exit(crate::platform::EXIT_INTERRUPTED);
                     }
-                    std::process::exit(crate::platform::EXIT_INTERRUPTED);
                 }
             });
         });
@@ -213,7 +265,8 @@ pub fn run_sql(args: &SqlArgs) -> i32 {
     cancel_on_interrupt();
     let var = |name: &str| std::env::var(name).ok().filter(|v| !v.is_empty());
     let mut out = std::io::BufWriter::new(std::io::stdout().lock());
-    let mut err = std::io::stderr().lock();
+    // Not locked for the run: the signal thread writes to stderr while the statement is polled.
+    let mut err = std::io::stderr();
     let mut stdin = std::io::stdin().lock();
     let mut sleep = std::thread::sleep;
     let mut io = SqlIo {
@@ -229,12 +282,19 @@ pub fn run_sql(args: &SqlArgs) -> i32 {
         running: &RUNNING,
     };
     let result = sql(args, &mut io);
-    set_running(&RUNNING, None);
+    if RUNNING.lock().is_ok_and(|s| matches!(*s, Slot::Cancelling)) {
+        // The signal thread ends the process once the cancel is answered; this thread must not end it first.
+        loop {
+            std::thread::park();
+        }
+    }
+    set_slot(&RUNNING, Slot::Idle);
     let statement = io.statement.take();
     finish_sql(result, statement.as_deref(), args.json, &mut err)
 }
 
-/// [`api::finish`], then (as text) the statement's id when it was accepted and the error does not name it.
+/// [`api::finish`] with the statement's id when it was accepted: a `statement` field of the JSON error, else a
+/// line after a text error that does not name it. After an interrupt, only the exit code.
 pub(crate) fn finish_sql(
     result: Result<(), PlatformError>,
     statement: Option<&str>,
@@ -242,7 +302,15 @@ pub(crate) fn finish_sql(
     err: &mut dyn Write,
 ) -> i32 {
     let note = match (&result, statement) {
-        (Err(e), Some(id)) if !json && !matches!(e, PlatformError::Statement(_)) => Some(id),
+        (Err(PlatformError::Interrupted), _) => return crate::platform::EXIT_INTERRUPTED,
+        (Err(e), Some(id)) if json => {
+            let mut doc = e.to_json();
+            doc["error"]["statement"] = Value::String(api::clean(id));
+            // A closed stderr leaves only the exit code to report the failure.
+            let _ = writeln!(err, "{doc}");
+            return e.exit_code();
+        }
+        (Err(e), Some(id)) if !matches!(e, PlatformError::Statement(_)) => Some(id),
         _ => None,
     };
     let code = api::finish(result, "sql", json, err);
@@ -279,32 +347,42 @@ pub(crate) fn sql(args: &SqlArgs, io: &mut SqlIo<'_>) -> Result<(), PlatformErro
     let ws = workspace_id(&client, token, &workspace, io.pause)?;
     let base = format!("/api/v1/w/{}/statements", segment(&ws));
 
-    let body = json!({"text": text, "compute": compute, "wait_timeout": io.wait_seconds});
-    let mut last_poll = Instant::now();
-    let resp = client.send_with(
-        "POST",
-        &base,
-        Some(token),
-        Some(body.to_string().as_bytes()),
-        &[("Idempotency-Key", &idempotency_key())],
-    )?;
-    let mut statement = answer(&client, &resp)?;
-    let id = statement
-        .get("id")
-        .and_then(Value::as_str)
-        .map(api::clean)
-        .ok_or_else(|| missing(&base, "id"))?;
+    // No wait on the submit: the id is what a signal needs to cancel, so it is asked for at once.
+    let body = json!({"text": text, "compute": compute, "wait_timeout": 0});
+    set_slot(io.running, Slot::Submitting { interrupted: false });
+    let submitted = client
+        .send_with(
+            "POST",
+            &base,
+            Some(token),
+            Some(body.to_string().as_bytes()),
+            &[("Idempotency-Key", &idempotency_key())],
+        )
+        .map_err(PlatformError::from)
+        .and_then(|resp| answer(&client, &resp))
+        .and_then(|statement| {
+            let id = statement
+                .get("id")
+                .and_then(Value::as_str)
+                .map(api::clean)
+                .ok_or_else(|| missing(&base, "id"))?;
+            Ok((statement, id))
+        });
+    let (mut statement, id) = match submitted {
+        Ok(submitted) => submitted,
+        Err(_) if was_interrupted(io.running) => return Err(PlatformError::Interrupted),
+        Err(e) => return Err(e),
+    };
     io.statement = Some(id.clone());
     let path = format!("{base}/{}", segment(&id));
-    set_running(
-        io.running,
-        Some(Running {
-            client: client.clone(),
-            path: path.clone(),
-            id: id.clone(),
-            token: token.to_owned(),
-        }),
-    );
+    let running = Running {
+        client: client.clone(),
+        path: path.clone(),
+        id: id.clone(),
+        token: token.to_owned(),
+    };
+    accept(io.running, running, io.err)?;
+    let mut last_poll: Option<Instant> = None;
     let mut unknown = 0;
     loop {
         match statement.get("state").and_then(Value::as_str) {
@@ -332,16 +410,17 @@ pub(crate) fn sql(args: &SqlArgs, io: &mut SqlIo<'_>) -> Result<(), PlatformErro
             }
             None => return Err(missing(&path, "state")),
         }
-        let since = last_poll.elapsed();
-        if since < POLL_FLOOR {
+        if let Some(since) = last_poll.map(|at| at.elapsed())
+            && since < POLL_FLOOR
+        {
             (io.pause)(POLL_FLOOR - since);
         }
-        last_poll = Instant::now();
+        last_poll = Some(Instant::now());
         let url = format!("{path}?wait_timeout={}", io.wait_seconds);
         statement = read(&client, &url, token, io.pause)?;
     }
     // Ended: a signal from here on only ends the process.
-    set_running(io.running, None);
+    set_slot(io.running, Slot::Idle);
 
     let pages = client.clone().with_max_response(MAX_RESULT_PAGE_BYTES);
     let mut out = Output::new(args.output());
@@ -399,10 +478,13 @@ pub(crate) fn sql(args: &SqlArgs, io: &mut SqlIo<'_>) -> Result<(), PlatformErro
     }
 }
 
-fn set_running(slot: &Mutex<Option<Running>>, running: Option<Running>) {
-    // A poisoned lock means the signal thread panicked: there is nothing left to tell it.
-    if let Ok(mut r) = slot.lock() {
-        *r = running;
+fn set_slot(slot: &Mutex<Slot>, state: Slot) {
+    // A poisoned lock means the signal thread panicked: there is nothing left to tell it. A cancel under way
+    // stays: the signal thread ends the process.
+    if let Ok(mut s) = slot.lock()
+        && !matches!(*s, Slot::Cancelling)
+    {
+        *s = state;
     }
 }
 
@@ -934,7 +1016,7 @@ mod tests {
             wait_seconds: 0,
             pause: &mut pause,
             statement: None,
-            running: &Mutex::new(None),
+            running: &Mutex::new(Slot::Idle),
         };
         let result = sql(args, &mut io);
         let statement = io.statement.take();
@@ -1075,7 +1157,7 @@ mod tests {
             doc,
             json!({"error": {"code": "statement_failed", "class": "TABLE_OR_VIEW_NOT_FOUND",
                              "sqlstate": "42P01", "message": "gone", "hint": null,
-                             "request_id": null}})
+                             "request_id": null, "statement": "stmt_9"}})
         );
     }
 
@@ -1202,7 +1284,7 @@ mod tests {
         // The second poll fails: the statement is still running, so a signal now would cancel it.
         let fake = Fake::start(vec![statement("running"), Reply::json(500, &json!({}))]);
         let env = signed_in(dir.path(), &fake.url());
-        let slot = Mutex::new(None);
+        let slot = Mutex::new(Slot::Idle);
         let mut out = Vec::new();
         let mut err = Vec::new();
         let mut stdin: &[u8] = b"";
@@ -1220,11 +1302,9 @@ mod tests {
             running: &slot,
         };
         assert!(sql(&args("select 1"), &mut io).is_err());
-        let running = slot
-            .lock()
-            .unwrap()
-            .take()
-            .expect("the statement is running");
+        let Slot::Running(running) = std::mem::take(&mut *slot.lock().unwrap()) else {
+            panic!("the statement is running");
+        };
         assert_eq!(running.id, "stmt_1");
 
         let fake = Fake::start(vec![statement("cancelled")]);
@@ -1264,7 +1344,63 @@ mod tests {
             running: &slot,
         };
         sql(&args("select 1"), &mut io).unwrap();
-        assert!(slot.lock().unwrap().is_none());
+        assert!(matches!(*slot.lock().unwrap(), Slot::Idle));
+    }
+
+    fn running_at(url: &str) -> Running {
+        Running {
+            client: api::client_for(url).unwrap(),
+            path: format!("/api/v1/w/{WS}/statements/stmt_1"),
+            id: "stmt_1".to_owned(),
+            token: "kcli_t".to_owned(),
+        }
+    }
+
+    #[test]
+    fn a_signal_while_submitting_cancels_once_the_id_is_known() {
+        let fake = Fake::start(vec![statement("cancelled")]);
+        let slot = Mutex::new(Slot::Submitting { interrupted: false });
+        let mut err = Vec::new();
+        assert!(!on_signal(&slot, &mut err), "waits for the id");
+        assert!(was_interrupted(&slot));
+        let result = accept(&slot, running_at(&fake.url()), &mut err);
+        assert!(matches!(result, Err(PlatformError::Interrupted)));
+        assert_eq!(fake.requests().len(), 1);
+        assert_eq!(
+            fake.requests()[0].line(),
+            format!("POST /api/v1/w/{WS}/statements/stmt_1:cancel")
+        );
+        let text = String::from_utf8(err).unwrap();
+        assert!(text.ends_with("statement stmt_1: cancel sent\n"), "{text}");
+
+        let mut err = Vec::new();
+        let code = finish_sql(result, Some("stmt_1"), true, &mut err);
+        assert_eq!(code, crate::platform::EXIT_INTERRUPTED);
+        assert!(err.is_empty(), "the cancel line already said it");
+    }
+
+    #[test]
+    fn a_second_signal_and_a_signal_with_nothing_to_cancel_end_the_process() {
+        let slot = Mutex::new(Slot::Submitting { interrupted: true });
+        assert!(on_signal(&slot, &mut Vec::new()));
+        let slot = Mutex::new(Slot::Idle);
+        assert!(on_signal(&slot, &mut Vec::new()));
+        // The main thread does not take back a cancel under way.
+        set_slot(&slot, Slot::Idle);
+        assert!(matches!(*slot.lock().unwrap(), Slot::Cancelling));
+    }
+
+    #[test]
+    fn a_json_error_after_the_submit_names_the_statement() {
+        let dir = tempfile::tempdir().unwrap();
+        let fake = Fake::start(vec![statement("running"), Reply::json(500, &json!({}))]);
+        let env = signed_in(dir.path(), &fake.url());
+        let mut a = args("select 1");
+        a.json = true;
+        let (code, _, err) = run_with(&a, env);
+        assert_eq!(code, 1, "{err}");
+        let doc: Value = serde_json::from_str(err.trim()).unwrap();
+        assert_eq!(doc["error"]["statement"], "stmt_1", "{err}");
     }
 
     #[test]
@@ -1318,7 +1454,8 @@ mod tests {
         let env = signed_in(dir.path(), &fake.url());
         let (code, _, err, pauses) = run_paused(&args("select 1"), env);
         assert_eq!(code, 0, "{err}");
-        assert_eq!(pauses.len(), 3, "{pauses:?}");
+        // The first GET follows the POST at once; the floor holds between polls.
+        assert_eq!(pauses.len(), 2, "{pauses:?}");
         assert!(
             pauses
                 .iter()
@@ -1338,7 +1475,7 @@ mod tests {
         let (code, out, err, pauses) = run_paused(&args("select 1"), env);
         assert_eq!(code, EXIT_FAILED);
         assert_eq!(out, "");
-        assert_eq!(pauses.len(), 5);
+        assert_eq!(pauses.len(), 4);
         assert_eq!(
             err,
             "krishiv sql: statement stmt_1 is in state `expired`, which this krishiv does not know \
