@@ -28,8 +28,8 @@ are done.
 
 1. Merge a pull request that sets the new version in the root `Cargo.toml` (`[workspace.package] version`) and
    updates `Cargo.lock`. The workspace crates share that version. A change that breaks `krishiv-client`'s public API
-   needs a new minor version while the major version is 0. The engine pins `krishiv-client` in its `Cargo.toml`, so a
-   new minor version reaches the `krishiv` binary only when that pin moves.
+   needs a new minor version while the major version is 0. The engine's `Cargo.toml` has a caret requirement on
+   `krishiv-client`, so a new minor version reaches the `krishiv` binary only when that requirement moves.
 2. Tag the merged commit on the default branch and push the tag:
 
    ```sh
