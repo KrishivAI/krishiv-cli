@@ -19,6 +19,8 @@ pub(crate) mod token_store;
 pub(crate) mod account;
 #[cfg(feature = "commands")]
 pub(crate) mod login;
+#[cfg(feature = "commands")]
+pub(crate) mod raw;
 
 #[cfg(test)]
 #[cfg(feature = "commands")]
@@ -29,6 +31,7 @@ mod fake;
 pub mod commands {
     pub use crate::account::{LogoutArgs, WhoamiArgs, run_logout, run_whoami};
     pub use crate::login::{LoginArgs, run_login};
+    pub use crate::raw::{ApiArgs, run_api};
 }
 
 /// The version of this crate, as sent in the `User-Agent` header.

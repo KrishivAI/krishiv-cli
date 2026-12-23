@@ -4,7 +4,7 @@
 
 use clap::{Parser, Subcommand};
 use krishiv_client::commands::{
-    LoginArgs, LogoutArgs, WhoamiArgs, run_login, run_logout, run_whoami,
+    ApiArgs, LoginArgs, LogoutArgs, WhoamiArgs, run_api, run_login, run_logout, run_whoami,
 };
 
 /// The Krishiv command line (example build).
@@ -23,6 +23,8 @@ enum Command {
     Whoami(WhoamiArgs),
     /// Forget the stored token.
     Logout(LogoutArgs),
+    /// Call the platform's API directly.
+    Api(ApiArgs),
 }
 
 fn main() {
@@ -31,6 +33,7 @@ fn main() {
         Command::Login(args) => run_login(args),
         Command::Whoami(args) => run_whoami(args),
         Command::Logout(args) => run_logout(args),
+        Command::Api(args) => run_api(args),
     };
     std::process::exit(code);
 }
