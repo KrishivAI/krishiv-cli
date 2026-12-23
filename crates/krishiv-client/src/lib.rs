@@ -2,13 +2,16 @@
 //! Client for the Krishiv platform API.
 //!
 //! This crate signs a user in with the device flow, keeps the token on the machine and sends typed requests to
-//! a Krishiv platform. Today its public surface is the command library of the `krishiv` binary (feature
-//! `commands`, on by default); without that feature it exports only [`VERSION`].
+//! a Krishiv platform. Today its public surface is the command library of the `krishiv` binary and the
+//! signed-in [`session`] other commands send requests through (feature `commands`, on by default); without
+//! that feature it exports only [`VERSION`].
 
 #[cfg(feature = "commands")]
 pub(crate) mod api;
 #[cfg(feature = "commands")]
 pub(crate) mod http;
+#[cfg(feature = "commands")]
+pub mod session;
 #[cfg(feature = "commands")]
 pub(crate) mod token_store;
 
