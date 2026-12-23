@@ -53,14 +53,16 @@ pub(crate) fn bundle(root: Node, notes: &mut Notes<'_>) -> Bundle {
     for Entry { key, line, value } in entries(root, "the file", notes) {
         match key.as_str() {
             "bundle" => {
-                let name = entries(value, &key, notes).into_iter().find(|e| e.key == "name");
-                match name.map(|e| (text(&e.value).map(str::to_owned), e.line)) {
-                    Some((None, line)) => notes.add(line, "bundle.name", NotRecognised, NOT_TEXT),
-                    Some((name, _)) => {
-                        out.name = name;
-                        notes.add(line, key, Translated, "");
+                for entry in entries(value, &key, notes) {
+                    let construct = format!("bundle.{}", entry.key);
+                    if entry.key != "name" {
+                        notes.add(entry.line, construct, Different, "left out: the new project does not use it");
+                    } else if let Some(name) = text(&entry.value) {
+                        out.name = Some(name.to_owned());
+                        notes.add(line, "bundle", Translated, "");
+                    } else {
+                        notes.add(entry.line, construct, NotRecognised, NOT_TEXT);
                     }
-                    None => {}
                 }
             }
             "include" => {

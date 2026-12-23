@@ -14,6 +14,7 @@ use crate::{Check, Entry, Outcome, Report, convert_python, convert_sql};
 
 const BUNDLE_FILES: [&str; 2] = ["databricks.yml", "databricks.yaml"];
 const REPORT_JSON: &str = "migration-report.json";
+const PROJECT_FILE: &str = "krishiv.yaml";
 /// A larger file in a folder of sources is data, not settings.
 const MAX_SETTINGS: u64 = 1 << 20;
 /// In a bundle, the folder that holds `databricks.yml`.
@@ -124,6 +125,15 @@ impl Project {
                     .file_name()
                     .map(|n| n.to_string_lossy().into_owned())
                     .unwrap_or_default();
+                let second = BUNDLE_FILES
+                    .iter()
+                    .find(|other| is_dir && **other != name && work.root.join(other).is_file());
+                if let Some(second) = second {
+                    let note = format!("not read, because `{name}` is there too: keep one of them");
+                    let mut notes = Notes::new(second);
+                    notes.add(1, *second, Outcome::NotTranslated, note);
+                    work.entries.extend(notes.finish());
+                }
                 match extension(&name) {
                     "py" | "sql" => {
                         // The folder around it is not searched.
@@ -618,7 +628,7 @@ impl Work {
                 "  pipeline/{key}: {{ spec: pipelines/{key}/spark-pipeline.yml }}"
             );
         }
-        self.files.insert("krishiv.yaml".into(), text);
+        self.files.insert(PROJECT_FILE.into(), text);
         let report = Report {
             entries: self.entries,
         };
@@ -652,7 +662,19 @@ impl Work {
         let (mut files, mut links) = (Vec::new(), Vec::new());
         let mut folders = vec![(self.root.clone(), String::new())];
         while let Some((folder, prefix)) = folders.pop() {
-            if !prefix.is_empty() && folder.join(REPORT_JSON).is_file() {
+            if !prefix.is_empty()
+                && folder.join(REPORT_JSON).is_file()
+                && folder.join(PROJECT_FILE).is_file()
+            {
+                let file = format!("{prefix}{PROJECT_FILE}");
+                let mut notes = Notes::new(&file);
+                notes.add(
+                    1,
+                    prefix,
+                    Outcome::Different,
+                    "an earlier result of this command: not converted again",
+                );
+                self.entries.extend(notes.finish());
                 continue;
             }
             for entry in std::fs::read_dir(&folder).map_err(io(&folder))? {

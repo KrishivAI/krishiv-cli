@@ -212,7 +212,39 @@ fn a_converted_project_in_the_folder_is_not_converted_again() {
     let dir = folder(&[("a.sql", TABLE)]);
     let first = Project::convert(dir.path(), &options()).unwrap();
     first.write(&dir.path().join("shop")).unwrap();
-    assert_eq!(Project::convert(dir.path(), &options()).unwrap(), first);
+    let second = Project::convert(dir.path(), &options()).unwrap();
+    let sources = |p: &Project| {
+        let names = p.files.keys().filter(|f| f.ends_with(".sql"));
+        names.cloned().collect::<Vec<_>>()
+    };
+    assert_eq!(sources(&second), sources(&first));
+    assert_eq!(outcome(&second, "shop/"), Outcome::Different);
+
+    // A report alone does not make a folder a result of this command.
+    fs::remove_file(dir.path().join("shop/krishiv.yaml")).unwrap();
+    let third = Project::convert(dir.path(), &options()).unwrap();
+    assert_ne!(sources(&third), sources(&first));
+}
+
+#[test]
+fn nothing_of_a_bundle_goes_without_a_word() {
+    let dir = folder(&[
+        (
+            "databricks.yml",
+            "bundle: {uuid: 1}\nresources: {pipelines: {a: {libraries: [{file: {path: a.sql}}]}}}\n",
+        ),
+        ("databricks.yaml", "bundle: {name: other}\n"),
+        ("a.sql", TABLE),
+    ]);
+    let long = "a".repeat(63);
+    let options = Options {
+        name: Some(long.clone()),
+        ..options()
+    };
+    let project = Project::convert(dir.path(), &options).unwrap();
+    assert_eq!(project.name, long);
+    assert_eq!(outcome(&project, "bundle.uuid"), Outcome::Different);
+    assert_eq!(outcome(&project, "databricks.yaml"), Outcome::NotTranslated);
 }
 
 #[test]
@@ -337,7 +369,14 @@ fn nothing_outside_the_folder_is_read() {
             .all(|text| !text.contains("'secret'"))
     );
     assert_eq!(outcome(&project, "../secret.sql"), Outcome::NotTranslated);
-    assert_eq!(outcome(&project, "link.sql"), Outcome::NotTranslated);
+    #[cfg(unix)]
+    assert!(
+        project
+            .report
+            .entries
+            .iter()
+            .any(|e| e.construct == "link.sql" && e.note.contains("a link is not followed"))
+    );
 }
 
 #[test]
