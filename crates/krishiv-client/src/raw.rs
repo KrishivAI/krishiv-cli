@@ -590,6 +590,7 @@ mod tests {
             terminal: false,
             can_ask: true,
             input,
+            closed: false,
         };
         let ran = run_with(&asked("y\n"), &["DELETE", "/a"], vec![Reply::empty(204)]);
         assert_eq!(ran.code, 0);
