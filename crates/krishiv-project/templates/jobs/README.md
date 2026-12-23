@@ -15,4 +15,5 @@ A Krishiv project: one SQL job that turns raw orders into daily revenue.
 3. `krishiv plan -t staging` shows what a deploy would change.
 4. `krishiv deploy -t staging` applies it. `krishiv rollback -t staging` goes back to the version before.
 
-The workflow signs in with two repository secrets: `KRISHIV_HOST` and `KRISHIV_TOKEN`.
+The workflow signs in with two repository secrets: `KRISHIV_HOST` and `KRISHIV_TOKEN`. A pull request from a fork gets no
+secrets, so it shows no plan.

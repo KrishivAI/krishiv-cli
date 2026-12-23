@@ -1,0 +1,68 @@
+# SPDX-License-Identifier: Apache-2.0
+# Uploads krishiv-client to crates.io when the owner pushes a version tag (vX.Y.Z). See RELEASING.md.
+#
+# - The tag's version must equal krishiv-client's version, and the tagged commit must be on the default branch.
+# - The job runs in the GitHub environment `release`, whose required reviewer approves each run.
+# - crates.io Trusted Publishing: the job exchanges its OIDC token for a short-lived crates.io token. No long-lived
+#   registry token is stored in this repository.
+name: release
+
+on:
+  push:
+    tags: ["v*.*.*"]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: "0"
+  RUSTFLAGS: -D warnings
+
+jobs:
+  crates-io:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    environment: release
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ${{ github.ref }}
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+        with:
+          toolchain: 1.99.1
+      - name: The tag names krishiv-client's version, on the default branch
+        env:
+          TAG: ${{ github.ref_name }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+        run: |
+          set -euo pipefail
+          crate=$(cargo metadata --no-deps --format-version 1 --locked \
+            | jq -r '.packages[] | select(.name == "krishiv-client") | .version')
+          if [ "${TAG#v}" != "$crate" ]; then
+            echo "::error::tag $TAG does not match krishiv-client $crate"
+            exit 1
+          fi
+          git fetch --no-tags origin "refs/heads/$DEFAULT_BRANCH:refs/remotes/origin/$DEFAULT_BRANCH"
+          if ! git merge-base --is-ancestor HEAD "origin/$DEFAULT_BRANCH"; then
+            echo "::error::tag $TAG is not on $DEFAULT_BRANCH"
+            exit 1
+          fi
+          echo "krishiv-client $crate from $(git rev-parse HEAD)"
+      - run: cargo test --workspace --locked
+      - run: cargo publish --dry-run -p krishiv-client --locked
+      - name: crates.io token (Trusted Publishing)
+        id: auth
+        uses: rust-lang/crates-io-auth-action@3268eb413133e2960fa4ae0e963ca76380c54cd9 # v1.0.6
+      - run: cargo publish -p krishiv-client --locked
+        env:
+          CARGO_REGISTRY_TOKEN: ${{ steps.auth.outputs.token }}

@@ -602,6 +602,13 @@ impl Fields {
         };
         let line = node.line;
         let file = text_of(node, key)?;
+        // The bundle is the same for every target, so a file's name cannot depend on a parameter.
+        if file.contains("${") {
+            return Err(Fault::new(
+                line,
+                format!("`{key}: {file}`: a file path takes no `${{…}}` parameter"),
+            ));
+        }
         let parts: Option<Vec<&str>> = Path::new(&file)
             .components()
             .map(|c| match c {
@@ -1034,5 +1041,16 @@ mod tests {
             });
             assert_eq!(files.ok(), Some(vec!["sql/a.sql".to_owned()]), "{file}");
         }
+    }
+
+    #[test]
+    fn a_file_path_takes_no_parameter() {
+        let text = "format: 1\nproject: p\nparams:\n  t: { type: string, default: a }\nresources:\n  \
+                    table/t: { columns: \"schema/${t}.yaml\" }\n";
+        let error = Project::parse(text).map(|_| ()).map_err(|e| e.to_string());
+        assert!(
+            error.as_ref().is_err_and(|e| e.contains("takes no `${")),
+            "{error:?}"
+        );
     }
 }

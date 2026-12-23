@@ -206,9 +206,12 @@ impl Names<'_> {
     }
 }
 
-/// Whether `sql` holds the name `schema`, in any case and with or without backticks.
+/// Whether `sql` holds the name `schema`, in any case, with or without backticks and with any space around a dot.
 fn names(sql: &str, schema: &str) -> bool {
-    let plain = |text: &str| text.replace('`', "").to_lowercase();
+    let plain = |text: &str| {
+        let text = text.replace('`', "").to_lowercase();
+        text.split('.').map(str::trim).collect::<Vec<_>>().join(".")
+    };
     let (sql, schema) = (plain(sql), plain(schema));
     let part = |c: char| c.is_alphanumeric() || c == '_';
     sql.match_indices(&schema).any(|(at, found)| {
@@ -385,6 +388,8 @@ resources:
             ("USE workspace.sales", true),
             ("SELECT * FROM workspace.sales2.t", false),
             ("SELECT * FROM my_workspace.sales.t", false),
+            ("SELECT * FROM workspace . sales.t", true),
+            ("SELECT * FROM `workspace`\n  .`sales` .t", true),
         ] {
             assert_eq!(names(sql, "workspace.sales"), found, "{sql}");
         }

@@ -39,7 +39,7 @@ pub struct Project {
     pub format: u32,
     /// `project:`, the name the platform keys deployments by within a workspace.
     pub name: String,
-    /// `params:`, typed values usable as `${name}` in any field.
+    /// `params:`, typed values usable as `${name}` in any field except a file path.
     pub params: BTreeMap<String, Param>,
     /// `targets:`, by name.
     pub targets: BTreeMap<String, Target>,
