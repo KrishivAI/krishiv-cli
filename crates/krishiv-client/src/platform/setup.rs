@@ -78,9 +78,11 @@ fn version(release: &str) -> Result<&str, PlatformError> {
     }
 }
 
-/// The `curl` words that write `url` to stdout: HTTPS only, redirects included.
+/// The `curl` words that write `url` to stdout: HTTPS only, redirects included. `-q` comes first so that
+/// no `.curlrc` can turn certificate checks off or add a proxy.
 fn fetch_words(url: &str) -> Vec<String> {
     [
+        "-q",
         "-fsSL",
         "--proto",
         "=https",
@@ -240,7 +242,7 @@ mod tests {
                 let url = words.last().map_or("", String::as_str);
                 calls.push(format!("curl {url}"));
                 assert!(capture);
-                assert_eq!(words[1..3], ["--proto", "=https"]);
+                assert_eq!(words[2..4], ["--proto", "=https"]);
                 let body = if url.ends_with("SHA256SUMS") {
                     sums.clone()
                 } else {
@@ -286,6 +288,12 @@ mod tests {
             std::fs::set_permissions(p, std::fs::Permissions::from_mode(0o755)).unwrap();
         }
         dir
+    }
+
+    #[test]
+    fn curl_reads_no_config_file() {
+        // `-q` disables `.curlrc` only as the first argument.
+        assert_eq!(fetch_words("https://example.invalid/x")[0], "-q");
     }
 
     #[test]
