@@ -142,6 +142,10 @@ pub(crate) enum Slot {
         /// Whether a signal arrived meanwhile.
         interrupted: bool,
     },
+    /// A signal arrived while it was being sent; the main thread is ending the process, after cancelling the
+    /// statement if it got an id. Holds the id until the one report of that interrupt is written, by whichever
+    /// thread takes it; `None` when there is nothing left to report.
+    Interrupting(Option<String>),
     /// The platform accepted it and it has not ended.
     Running(Running),
     /// The statement (its id) ended and its result is being read: a signal only ends the process.
@@ -165,9 +169,9 @@ static JSON_ERRORS: AtomicBool = AtomicBool::new(false);
 /// The time the cancel request may take before the process ends anyway.
 const CANCEL_TIMEOUT: Duration = Duration::from_secs(5);
 
-/// Sends `POST .../statements/{id}:cancel` once and says on `err` what came of it. Its failure changes nothing:
-/// the process ends with 130 either way. With `json`, the line is the message of the one JSON error object.
-fn cancel(running: &Running, json: bool, err: &mut dyn Write) {
+/// Sends `POST .../statements/{id}:cancel` once; the line saying what came of it. Its failure changes nothing:
+/// the process ends with 130 either way.
+fn cancel(running: &Running) -> String {
     let client = running.client.clone().with_timeout(CANCEL_TIMEOUT);
     let url = format!("{}:cancel", running.path);
     let outcome = match client.send("POST", &url, Some(&running.token), None) {
@@ -175,9 +179,13 @@ fn cancel(running: &Running, json: bool, err: &mut dyn Write) {
         Ok(resp) => format!("cancel refused ({})", resp.status),
         Err(e) => format!("cancel not sent: {e}"),
     };
-    let message = format!("interrupted; statement {}: {outcome}", running.id);
+    format!("interrupted; statement {}: {outcome}", running.id)
+}
+
+/// Writes the line of [`cancel`] to `err`. With `json`, it is the message of the one JSON error object.
+fn report_cancel(message: &str, id: &str, json: bool, err: &mut dyn Write) {
     if json {
-        interrupted_json(&message, Some(&running.id), err);
+        interrupted_json(message, Some(id), err);
     } else {
         // A closed stderr leaves only the exit code.
         let _ = writeln!(err, "{message}");
@@ -212,7 +220,7 @@ fn on_signal(slot: &Mutex<Slot>, json: bool, err: &mut dyn Write) -> bool {
     let statement = match std::mem::replace(&mut *state, Slot::Cancelling) {
         Slot::Running(running) => {
             drop(state);
-            cancel(&running, json, err);
+            report_cancel(&cancel(&running), &running.id, json, err);
             return true;
         }
         Slot::Submitting { interrupted: false } => {
@@ -229,6 +237,16 @@ fn on_signal(slot: &Mutex<Slot>, json: bool, err: &mut dyn Write) -> bool {
             return false;
         }
         Slot::Ended(id) => Some(id),
+        // Ends the process at once. One report: nothing more when the main thread has written it.
+        Slot::Interrupting(owed) => {
+            *state = Slot::Interrupting(None);
+            if let Some(id) = owed {
+                let message =
+                    format!("interrupted; statement {id}: exiting before the cancel was answered");
+                report_cancel(&message, &id, json, err);
+            }
+            return true;
+        }
         Slot::Idle | Slot::Submitting { interrupted: true } | Slot::Cancelling => None,
     };
     if json {
@@ -250,9 +268,17 @@ fn accept(
     };
     match *state {
         Slot::Submitting { interrupted: true } => {
+            *state = Slot::Interrupting(Some(running.id.clone()));
             // Unlocked for the request: a second signal ends the process at once.
             drop(state);
-            cancel(&running, json, err);
+            let message = cancel(&running);
+            // Written under the lock, so a second signal cannot end the process halfway through the line.
+            if let Ok(mut state) = slot.lock()
+                && let Slot::Interrupting(owed) = &mut *state
+                && owed.take().is_some()
+            {
+                report_cancel(&message, &running.id, json, err);
+            }
             Err(PlatformError::Interrupted)
         }
         Slot::Cancelling => Ok(()),
@@ -269,17 +295,37 @@ fn release(slot: &Mutex<Slot>) -> bool {
     let Ok(mut state) = slot.lock() else {
         return true;
     };
-    if matches!(*state, Slot::Cancelling) {
-        return false;
+    match *state {
+        Slot::Cancelling => return false,
+        // Kept: the interrupt is reported, and a late signal must not report it again.
+        Slot::Interrupting(_) => {}
+        _ => *state = Slot::Idle,
     }
-    *state = Slot::Idle;
     true
 }
 
-/// Whether a signal arrived while the statement was being sent.
-fn was_interrupted(slot: &Mutex<Slot>) -> bool {
-    slot.lock()
-        .is_ok_and(|s| matches!(*s, Slot::Submitting { interrupted: true }))
+/// The submit failed. Whether a signal arrived while it was being sent; with `json`, the interrupt's one object is
+/// written here, under the lock, so a second signal writes no other and cannot end the process halfway through it.
+fn end_unsubmitted(slot: &Mutex<Slot>, json: bool, err: &mut dyn Write) -> bool {
+    let Ok(mut state) = slot.lock() else {
+        return false;
+    };
+    match *state {
+        Slot::Submitting { interrupted: true } => {
+            *state = Slot::Interrupting(None);
+            if json {
+                interrupted_json(
+                    "interrupted; the statement's id is not known, so it was not cancelled",
+                    None,
+                    err,
+                );
+            }
+            true
+        }
+        // A second signal has reported it and is ending the process.
+        Slot::Cancelling => true,
+        _ => false,
+    }
 }
 
 /// From the first call on, a SIGINT or SIGTERM cancels the running statement (if any) and ends the process
@@ -429,17 +475,13 @@ pub(crate) fn sql(args: &SqlArgs, io: &mut SqlIo<'_>) -> Result<(), PlatformErro
         });
     let (mut statement, id) = match submitted {
         Ok(submitted) => submitted,
-        Err(_) if was_interrupted(io.running) => {
-            if args.json {
-                interrupted_json(
-                    "interrupted; the statement's id is not known, so it was not cancelled",
-                    None,
-                    io.err,
-                );
-            }
-            return Err(PlatformError::Interrupted);
+        Err(e) => {
+            return Err(if end_unsubmitted(io.running, args.json, io.err) {
+                PlatformError::Interrupted
+            } else {
+                e
+            });
         }
-        Err(e) => return Err(e),
     };
     io.statement = Some(id.clone());
     let path = format!("{base}/{}", segment(&id));
@@ -1381,7 +1423,7 @@ mod tests {
             ..running
         };
         let mut err = Vec::new();
-        cancel(&running, false, &mut err);
+        report_cancel(&cancel(&running), &running.id, false, &mut err);
         let reqs = fake.requests();
         assert_eq!(reqs.len(), 1);
         assert_eq!(
@@ -1430,7 +1472,10 @@ mod tests {
         let slot = Mutex::new(Slot::Submitting { interrupted: false });
         let mut err = Vec::new();
         assert!(!on_signal(&slot, false, &mut err), "waits for the id");
-        assert!(was_interrupted(&slot));
+        assert!(matches!(
+            *slot.lock().unwrap(),
+            Slot::Submitting { interrupted: true }
+        ));
         let result = accept(&slot, running_at(&fake.url()), false, &mut err);
         assert!(matches!(result, Err(PlatformError::Interrupted)));
         assert_eq!(fake.requests().len(), 1);
@@ -1445,6 +1490,38 @@ mod tests {
         let code = finish_sql(result, Some("stmt_1"), true, &mut err);
         assert_eq!(code, crate::platform::EXIT_INTERRUPTED);
         assert!(err.is_empty(), "the cancel line already said it");
+    }
+
+    #[test]
+    fn a_second_signal_during_the_cancel_reports_the_id_and_the_cancel_does_not_again() {
+        for json in [false, true] {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let url = format!("http://{}", listener.local_addr().unwrap());
+            let slot = Mutex::new(Slot::Submitting { interrupted: true });
+            let mut main_err = Vec::new();
+            let second = std::thread::scope(|scope| {
+                let server = scope.spawn(|| {
+                    let (mut stream, _) = listener.accept().unwrap();
+                    let mut request = [0_u8; 4096];
+                    assert!(std::io::Read::read(&mut stream, &mut request).unwrap() > 0);
+                    // The cancel is sent and not answered.
+                    let mut err = Vec::new();
+                    assert!(on_signal(&slot, json, &mut err));
+                    stream
+                        .write_all(
+                            b"HTTP/1.1 200 X\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                        )
+                        .unwrap();
+                    err
+                });
+                assert!(accept(&slot, running_at(&url), json, &mut main_err).is_err());
+                server.join().unwrap()
+            });
+            assert!(main_err.is_empty(), "the second signal reported it");
+            let text = String::from_utf8(second).unwrap();
+            assert_eq!(text.lines().count(), 1, "{text}");
+            assert!(text.contains("stmt_1"), "{text}");
+        }
     }
 
     #[test]
@@ -1476,6 +1553,21 @@ mod tests {
             doc["error"]["message"],
             "interrupted; statement stmt_1: cancel sent"
         );
+        // A second signal after that object writes no second one, before or after the run is released.
+        assert!(release(&slot));
+        let mut err = Vec::new();
+        assert!(on_signal(&slot, true, &mut err));
+        assert!(err.is_empty());
+
+        // The submit fails after a signal: one object, and a second signal adds none.
+        let slot = Mutex::new(Slot::Submitting { interrupted: false });
+        let mut err = Vec::new();
+        assert!(!on_signal(&slot, true, &mut err));
+        assert!(end_unsubmitted(&slot, true, &mut err));
+        assert_eq!(object(&err)["error"]["code"], "interrupted");
+        let mut err = Vec::new();
+        assert!(on_signal(&slot, true, &mut err));
+        assert!(err.is_empty());
 
         // Running: the signal thread's cancel.
         let fake = Fake::start(vec![statement("cancelled")]);
