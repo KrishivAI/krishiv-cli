@@ -30,11 +30,12 @@ are done.
    updates `Cargo.lock`. The workspace crates share that version. A change that breaks `krishiv-client`'s public API
    needs a new minor version while the major version is 0. The engine's `Cargo.toml` has a caret requirement on
    `krishiv-client`, so a new minor version reaches the `krishiv` binary only when that requirement moves.
-2. Tag the merged commit on the default branch and push the tag:
+2. Tag that pull request's merge commit and push the tag. Use its commit ID, not `origin/main`, which may already
+   hold later changes:
 
    ```sh
    git fetch origin
-   git tag -s vX.Y.Z origin/main -m "krishiv-client X.Y.Z"
+   git tag -s vX.Y.Z <merge-commit-id> -m "krishiv-client X.Y.Z"
    git push origin vX.Y.Z
    ```
 
