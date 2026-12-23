@@ -216,7 +216,7 @@ pub(crate) fn platform(
     if args.print {
         let mut line = vec![shell_word(&host.display().to_string())];
         line.extend(words.iter().map(|w| shell_word(w)));
-        let _ = writeln!(out, "{}", line.join(" "));
+        emit(out, &line.join(" "))?;
         return Ok(0);
     }
     if !host.is_file() {
@@ -349,8 +349,7 @@ fn print_status(stdout: &str, json: bool, out: &mut dyn Write) -> Result<(), Pla
         PlatformError::Other("the installation's status is not a JSON line".to_owned())
     })?;
     if json {
-        let _ = writeln!(out, "{doc}");
-        return Ok(());
+        return emit(out, &doc.to_string());
     }
     let text = |k: &str| doc.get(k).and_then(Value::as_str).map(api::clean);
     let ready = doc.get("ready").and_then(Value::as_bool).unwrap_or(false);
@@ -375,8 +374,18 @@ fn print_status(stdout: &str, json: bool, out: &mut dyn Write) -> Result<(), Pla
             lines.push(format!("{label}: {v}"));
         }
     }
-    let _ = writeln!(out, "{}", lines.join("\n"));
-    Ok(())
+    emit(out, &lines.join("\n"))
+}
+
+/// Writes `text` and a newline to `out`. A reader that closed the pipe wants no more, so that is not an error;
+/// any other failure is, or a lost result would exit 0.
+fn emit(out: &mut dyn Write, text: &str) -> Result<(), PlatformError> {
+    match writeln!(out, "{text}").and_then(|()| out.flush()) {
+        Err(e) if e.kind() != std::io::ErrorKind::BrokenPipe => Err(PlatformError::Other(format!(
+            "cannot write the output: {e}"
+        ))),
+        _ => Ok(()),
+    }
 }
 
 /// `word` quoted for a POSIX shell when it needs it.
@@ -685,5 +694,30 @@ mod tests {
             String::from_utf8(out).unwrap(),
             "ready: yes\nversion: 0.1.0\nform: compose\nsetup: done\n"
         );
+    }
+
+    /// A writer that fails every write with one kind of error.
+    struct Failing(std::io::ErrorKind);
+
+    impl Write for Failing {
+        fn write(&mut self, _: &[u8]) -> std::io::Result<usize> {
+            Err(self.0.into())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn a_failed_output_write_is_an_error_unless_the_pipe_closed() {
+        let line = r#"{"ready": true}"#;
+        for json in [true, false] {
+            let mut full = Failing(std::io::ErrorKind::StorageFull);
+            let e = print_status(line, json, &mut full).unwrap_err();
+            assert!(e.to_string().starts_with("cannot write the output"), "{e}");
+            let mut closed = Failing(std::io::ErrorKind::BrokenPipe);
+            print_status(line, json, &mut closed).unwrap();
+        }
     }
 }

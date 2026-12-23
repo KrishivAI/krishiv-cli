@@ -255,7 +255,13 @@ impl Client {
         bearer: Option<&str>,
         json: Option<&[u8]>,
     ) -> Result<Response, HttpError> {
-        self.send_body(method, path, bearer, json.map(|b| ("application/json", b)))
+        self.send_full(
+            method,
+            path,
+            bearer,
+            json.map(|b| ("application/json", b)),
+            &[],
+        )
     }
 
     /// [`Client::send`] with extra request headers (names and values from this crate, never from a server).
@@ -267,8 +273,13 @@ impl Client {
         json: Option<&[u8]>,
         headers: &[(&str, &str)],
     ) -> Result<Response, HttpError> {
-        let body = json.map(|b| ("application/json", b));
-        self.request(method, path, bearer, body, headers)
+        self.send_full(
+            method,
+            path,
+            bearer,
+            json.map(|b| ("application/json", b)),
+            headers,
+        )
     }
 
     /// As [`Client::send`], with a body of any media type.
@@ -279,10 +290,10 @@ impl Client {
         bearer: Option<&str>,
         body: Option<(&str, &[u8])>,
     ) -> Result<Response, HttpError> {
-        self.request(method, path, bearer, body, &[])
+        self.send_full(method, path, bearer, body, &[])
     }
 
-    fn request(
+    fn send_full(
         &self,
         method: &str,
         path: &str,
