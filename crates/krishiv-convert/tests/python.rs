@@ -348,3 +348,95 @@ fn a_file_without_a_pipeline_is_not_touched() {
     assert_eq!(converted.text, python);
     assert!(converted.entries.is_empty());
 }
+
+/// A table function that reads a batch and uses `expression`, after `before`.
+fn joined(before: &str, expression: &str) -> String {
+    format!(
+        "import dlt\n{before}\n@dlt.table\ndef a():\n    return spark.read.table('r').join({expression}, 'id')\n"
+    )
+}
+
+#[test]
+fn a_name_the_file_does_not_explain_is_not_taken_for_a_batch() {
+    for (before, expression) in [
+        ("from helpers import load", "load()"),
+        ("from helpers import events", "events"),
+        ("import helpers", "helpers.load()"),
+        ("import helpers.io as h", "h.load()"),
+        ("from .helpers import (load, other as o)", "o()"),
+        ("from helpers import *", "load()"),
+        (
+            "from pyspark.sql.functions import *\nfrom helpers import *",
+            "load()",
+        ),
+        ("# MAGIC %run ./helpers", "load()"),
+        ("", "load()"),
+        ("from helpers import load\nevents = load()", "events"),
+        ("a, b = load()", "b"),
+        ("frames = {}\nframes['e'] = load()", "frames['e']"),
+        (
+            "if x:\n    e = spark.read.table('a')\nelse:\n    e = spark.readStream.table('a')",
+            "e",
+        ),
+    ] {
+        let python = joined(before, expression);
+        assert!(text(&python).contains("\n@dlt.table\n"), "{python}");
+        assert_eq!(
+            with(Outcome::NotRecognised, &python),
+            ["dlt.table"],
+            "{python}"
+        );
+    }
+    let factory = "import dlt\ndef make(events):\n    @dlt.table\n    def a():\n        return spark.read.table('r').join(events)\n";
+    assert_eq!(with(Outcome::NotRecognised, factory), ["dlt.table"]);
+}
+
+#[test]
+fn a_name_the_file_explains_is_followed() {
+    for (before, expression, table) in [
+        ("e = spark.readStream.table('e')", "e", "table"),
+        ("e = spark.read.table('e')", "e", "materialized_view"),
+        ("Q = 'SELECT * FROM r, STREAM(e)'", "spark.sql(Q)", "table"),
+        (
+            "from pyspark.sql import functions as F\nfrom config import NAME, SCHEMA",
+            "spark.read.schema(SCHEMA).table(NAME).select(F.col('id'))",
+            "materialized_view",
+        ),
+        (
+            "from pyspark.sql.functions import *",
+            "broadcast(spark.table('x'))",
+            "materialized_view",
+        ),
+        (
+            "KEEP = ['a']\ndef keep(df, columns=KEEP):\n    out = df.select(*[c for c in columns])\n    return out",
+            "keep(spark.read.table('x'))",
+            "materialized_view",
+        ),
+        (
+            "for t in ['a', 'b']:\n    print(t)",
+            "spark.table('x').hint(t)",
+            "materialized_view",
+        ),
+    ] {
+        let python = joined(before, expression);
+        assert!(
+            text(&python).contains(&format!("\n@dp.{table}\n")),
+            "{}",
+            text(&python)
+        );
+    }
+    // The function's own variable hides the file's.
+    let python = "import dlt\nd = spark.readStream.table('s')\n@dlt.table\ndef a():\n    d = spark.read.table('b')\n    return d\n";
+    assert!(text(python).contains("\n@dp.materialized_view\n"));
+}
+
+#[test]
+fn a_list_that_loses_every_item_loses_its_last_comma() {
+    let python = "import dlt\n@dlt.table(\n    table_properties={'pipelines.autoOptimize.managed': 'true',},\n)\ndef a():\n    return spark.read.table('s')\n";
+    let new = text(python);
+    assert!(new.contains("table_properties={}"), "{new}");
+    let python =
+        "import dlt\n@dlt.table(temporary=False,)\ndef a():\n    return spark.read.table('s')\n";
+    let new = text(python);
+    assert!(new.contains("@dp.materialized_view()\n"), "{new}");
+}

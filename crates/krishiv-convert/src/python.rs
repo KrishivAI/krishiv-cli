@@ -16,6 +16,8 @@ use crate::{
     sql,
 };
 
+mod reads;
+
 const MODULE: &str = "from pyspark import pipelines as";
 const COMPUTED: &str = "left as written: the value is computed, and no code is run to find it. Compare it with the table in the guide by hand";
 
@@ -121,13 +123,10 @@ impl Api {
 enum Reads {
     Nothing,
     Batch,
-    /// A function that is defined more than once, with different reads.
+    /// Definitions with different reads, or a name that the file does not explain.
     Unsure,
     Stream,
 }
-
-/// The bodies of the file's functions. A name may be defined more than once.
-type Bodies = BTreeMap<String, Vec<Range<usize>>>;
 
 /// How the file names the module.
 #[derive(Default)]
@@ -514,7 +513,7 @@ impl File<'_> {
 
     /// The decorated functions that define a dataset or a flow.
     fn functions(&self, uses: &[Use]) -> Vec<Function> {
-        let bodies = self.bodies();
+        let names = self.names();
         let mut functions = Vec::new();
         let mut at = 0;
         while let Some(line) = self.lines.get(at) {
@@ -557,7 +556,7 @@ impl File<'_> {
             functions.push(Function {
                 decorators,
                 dataset,
-                reads: self.reads(&body, &bodies, uses, &mut Vec::new()),
+                reads: self.reads(&body, &names, uses, &mut Vec::new()),
                 view: used.api == Api::View,
             });
         }
@@ -574,86 +573,6 @@ impl File<'_> {
             Some(first) if api != Api::Append => self.literal(&first.value),
             _ => own,
         }
-    }
-
-    /// The tokens of the body of the `def` at line `at`.
-    fn body(&self, at: usize) -> Range<usize> {
-        let Some(def) = self.lines.get(at) else {
-            return 0..0;
-        };
-        let end = self
-            .lines
-            .iter()
-            .skip(at + 1)
-            .take_while(|l| l.indent > def.indent)
-            .last()
-            .unwrap_or(def);
-        // The parameters are part of it, for a body on the same line.
-        def.tokens.start + 2..end.tokens.end
-    }
-
-    /// The bodies of the functions of the file, by name.
-    fn bodies(&self) -> Bodies {
-        let mut bodies = Bodies::new();
-        for (at, line) in self.lines.iter().enumerate() {
-            if self.word(line.tokens.start) == "def" {
-                bodies
-                    .entry(self.word(line.tokens.start + 1).to_owned())
-                    .or_default()
-                    .push(self.body(at));
-            }
-        }
-        bodies
-    }
-
-    /// What code reads, in itself or in the file's functions it calls.
-    fn reads<'b>(
-        &self,
-        body: &Range<usize>,
-        bodies: &'b Bodies,
-        uses: &[Use],
-        seen: &mut Vec<&'b str>,
-    ) -> Reads {
-        let mut found = Reads::Nothing;
-        for i in body.clone() {
-            // A read of the module may have been imported under any name.
-            let used = uses.iter().find(|u| u.tokens.start == i).map(|u| u.api);
-            let here = match (used, self.tokens.get(i).map(|t| &t.kind)) {
-                (Some(Api::Read { stream: true }), _) => Reads::Stream,
-                (Some(Api::Read { stream: false }), _) => Reads::Batch,
-                (_, Some(Kind::Text { body, .. }))
-                    if sql::reads_stream(self.source.get(body.clone()).unwrap_or_default()) =>
-                {
-                    Reads::Stream
-                }
-                (_, Some(Kind::Name)) => match self.word(i) {
-                    "readStream" | "read_stream" => Reads::Stream,
-                    "read" | "table" | "sql" | "createDataFrame" | "range" if self.after_dot(i) => {
-                        Reads::Batch
-                    }
-                    name => match bodies.get_key_value(name) {
-                        Some((name, inner))
-                            if self.symbol(i + 1, b'(') && !seen.contains(&name.as_str()) =>
-                        {
-                            seen.push(name);
-                            let mut each: Vec<_> = inner
-                                .iter()
-                                .map(|body| self.reads(body, bodies, uses, seen))
-                                .collect();
-                            each.dedup();
-                            match each.as_slice() {
-                                [one] => *one,
-                                _ => Reads::Unsure,
-                            }
-                        }
-                        _ => Reads::Nothing,
-                    },
-                },
-                _ => Reads::Nothing,
-            };
-            found = found.max(here);
-        }
-        found
     }
 
     fn convert_use(&mut self, used: &Use, imports: &Imports, functions: &[Function]) {
@@ -840,10 +759,8 @@ impl File<'_> {
                 self.edits.insert(start, format!("{name}="));
             }
         }
-        let ranges: Vec<_> = arguments.iter().map(|a| self.range(&a.tokens)).collect();
-        for &index in &gone {
-            self.edits.delete_item(&ranges, index, &gone);
-        }
+        let items: Vec<_> = arguments.iter().map(|a| a.tokens.clone()).collect();
+        self.delete_items(&items, &gone);
     }
 
     /// Handles one argument. True when it must go.
@@ -985,12 +902,25 @@ impl File<'_> {
                 gone.push(index);
             }
         }
-        let ranges: Vec<_> = pairs
+        let items: Vec<_> = pairs
             .iter()
-            .map(|(key, value)| self.range(&(key.start..value.end)))
+            .map(|(key, value)| key.start..value.end)
             .collect();
-        for &index in &gone {
-            self.edits.delete_item(&ranges, index, &gone);
+        self.delete_items(&items, &gone);
+    }
+
+    /// Deletes the items of a bracket that are listed in `gone`.
+    fn delete_items(&mut self, items: &[Range<usize>], gone: &[usize]) {
+        let ranges: Vec<_> = items.iter().map(|item| self.range(item)).collect();
+        for &index in gone {
+            self.edits.delete_item(&ranges, index, gone);
+        }
+        // `(a,)` without `a` is `()`: Python refuses a comma alone.
+        if let Some(last) = items.last()
+            && gone.len() == items.len()
+            && self.symbol(last.end, b',')
+        {
+            self.edits.delete(self.range(&(last.end..last.end + 1)));
         }
     }
 

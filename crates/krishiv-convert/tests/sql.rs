@@ -317,3 +317,23 @@ fn a_converted_file_converts_to_itself() {
     );
     assert_eq!(text(&once), once);
 }
+
+#[test]
+fn a_name_with_a_parameter_is_read_whole() {
+    for name in [
+        "${schema}.orders",
+        "${env}_sales.orders",
+        "sales_${env}.orders",
+        "a.${my.table}",
+    ] {
+        let sql = format!(
+            "CREATE OR REFRESH STREAMING TABLE {name} (id INT, CONSTRAINT c EXPECT (id > 0) ON VIOLATION DROP ROW) AS SELECT * FROM STREAM(s)"
+        );
+        assert_eq!(with(Outcome::NotTranslated, &sql).len(), 1, "{sql}");
+    }
+    let sql = "APPLY CHANGES INTO ${schema}.a FROM b KEYS (id) SEQUENCE BY ts;\nAPPLY CHANGES INTO ${schema}.${my.b} FROM b KEYS (id) SEQUENCE BY ts;";
+    assert_eq!(
+        text(sql),
+        "CREATE FLOW `${schema}_a` AS AUTO CDC INTO ${schema}.a FROM b KEYS (id) SEQUENCE BY ts;\nCREATE FLOW `${schema}_${my.b}` AS AUTO CDC INTO ${schema}.${my.b} FROM b KEYS (id) SEQUENCE BY ts;"
+    );
+}
