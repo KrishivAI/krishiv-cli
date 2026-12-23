@@ -113,7 +113,8 @@ fn is_mask(source: &str, tokens: &[Token], at: usize) -> bool {
 
 /// Whether the query reads a stream: `STREAM(t)` or `STREAM t` where a table stands, also after a comma. `None`
 /// when that cannot be told: the text ends with `STREAM` (a table of that name, or a name that is added later), it goes
-/// on in the same word (`stream{n}`), it is no complete SQL, it starts with `STREAM`, or it is prose.
+/// on in the same word (`stream{n}`), it is no complete SQL, it starts with `STREAM` or within a list, or it
+/// is prose.
 pub(crate) fn reads_stream(sql: &str) -> Option<bool> {
     let Ok(tokens) = tokens(sql) else {
         // An open quote or comment. Only the words are left to look at.
@@ -126,16 +127,23 @@ pub(crate) fn reads_stream(sql: &str) -> Option<bool> {
         });
         return if may { None } else { Some(false) };
     };
-    // The rest of a text that starts before this one: `"SELECT * FROM " "STREAM(t)"`. The bare word is no SQL.
+    // The rest of a text that starts before this one: `"SELECT * FROM " "STREAM(t)"`. The caller looks at the bare word.
     if sql.len() > "STREAM".len() && tokens.first().is_some_and(|t| word(sql, t, "STREAM")) {
         return None;
     }
     let live = live_prefixes(sql, &tokens);
+    // `Rows from stream sources` is a comment.
+    let query = tokens.first().is_some_and(|t| {
+        t.kind == Kind::Symbol(b'(') || QUERY_STARTS.iter().any(|w| word(sql, t, w))
+    });
+    // `"SELECT * FROM a" ", STREAM(b)"`: the list of tables starts in another text.
+    let listed = tokens.windows(2).any(|pair| {
+        matches!(pair, [comma, t] if comma.kind == Kind::Symbol(b',') && word(sql, t, "STREAM"))
+    });
+    if !query && listed {
+        return None;
+    }
     if live.stream {
-        // `Rows from stream sources` is a comment.
-        let query = tokens.first().is_some_and(|t| {
-            t.kind == Kind::Symbol(b'(') || QUERY_STARTS.iter().any(|w| word(sql, t, w))
-        });
         query.then_some(true)
     } else if live.cut {
         None
@@ -152,13 +160,15 @@ const QUERY_STARTS: [&str; 9] = [
 /// Whether the word `STREAM` before the token at `at` is the name of a table: `stream.events`, or `FROM stream WHERE`.
 /// `None` when it may be either.
 fn names_table(source: &str, tokens: &[Token], at: usize) -> Option<bool> {
-    const CLAUSES: [&str; 32] = [
+    const CLAUSES: [&str; 36] = [
         "ANTI",
         "AS",
         "CLUSTER",
         "CROSS",
         "DISTRIBUTE",
         "EXCEPT",
+        "FETCH",
+        "FOR",
         "FULL",
         "GROUP",
         "HAVING",
@@ -168,6 +178,7 @@ fn names_table(source: &str, tokens: &[Token], at: usize) -> Option<bool> {
         "LATERAL",
         "LEFT",
         "LIMIT",
+        "MATCH_RECOGNIZE",
         "MINUS",
         "NATURAL",
         "OFFSET",
@@ -185,6 +196,7 @@ fn names_table(source: &str, tokens: &[Token], at: usize) -> Option<bool> {
         "USING",
         "WHERE",
         "WINDOW",
+        "WITH",
     ];
     let next = tokens.get(at)?;
     let joined = at

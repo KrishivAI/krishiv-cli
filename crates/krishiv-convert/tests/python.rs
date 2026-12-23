@@ -447,6 +447,31 @@ fn a_name_the_file_does_not_explain_is_not_taken_for_a_batch() {
         ("", "spark.sql('SELECT * FROM ' 'STREAM(events)')"),
         ("", "spark.sql('SELECT * FROM ' 'STREAM events')"),
         ("", "spark.sql('SELECT * FROM ' + 'STREAM ' + name)"),
+        ("", "spark.sql('SELECT * FROM ' + 'STREAM' + '(events)')"),
+        ("", "spark.sql('SELECT * FROM ' 'STREAM' '(events)')"),
+        (
+            "",
+            "spark.sql('SELECT * FROM a' + ', STREAM(' + name + ')')",
+        ),
+        // `case` sets a variable of the file.
+        (
+            "e = spark.readStream.table('e')\nmatch x:\n    case e: pass",
+            "e",
+        ),
+        (
+            "e = spark.readStream.table('e')\nmatch x:\n    case A(b=[e, _]): pass",
+            "e",
+        ),
+        (
+            "e = spark.readStream.table('e')\nmatch x:\n    case 1: e = y",
+            "e",
+        ),
+        // So may these.
+        (
+            "e = spark.read.table('e')\nglobals()['e'] = spark.readStream.table('e')",
+            "e",
+        ),
+        ("e = spark.read.table('e')\nexec(code)", "e"),
         ("", "spark.table('a').comment('Rows from stream sources')"),
         (
             "@add_method(DataFrame)\ndef load(df):\n    return spark.readStream.table('e')",
@@ -656,6 +681,17 @@ fn a_name_the_file_explains_is_followed() {
             "spark.table('x').limit(1)",
             "materialized_view",
         ),
+        // The bare word is no SQL when it is not joined to more.
+        (
+            "from pyspark.sql import functions as F",
+            "spark.table('x').withColumn('kind', F.lit('stream')).fillna('stream')",
+            "materialized_view",
+        ),
+        (
+            "",
+            "spark.sql('SELECT * FROM stream FOR SYSTEM_VERSION AS OF 3')",
+            "materialized_view",
+        ),
         ("", "spark.sql('SELECT * FROM STREAM events')", "table"),
         (
             "",
@@ -696,6 +732,16 @@ fn a_name_the_file_explains_is_followed() {
             "{python}"
         );
     }
+    // The parameter of a function within the function hides the file's variable there.
+    for inner in ["async def b(d)", "def b[T](d)", "async def b[T](d: T)"] {
+        let python = format!(
+            "import dlt\nd = spark.readStream.table('s')\n@dlt.table\ndef a():\n    {inner}:\n        return d\n    return spark.table('t')\n"
+        );
+        assert!(!text(&python).contains("\n@dp.table\n"), "{python}");
+    }
+    // A variable of the function around this one hides a built-in name.
+    let python = "import dlt\ndef make():\n    filter = spark.readStream.table('e')\n    @dlt.table\n    def a():\n        return spark.read.table('r').join(filter)\n";
+    assert!(!text(python).contains("@dp.materialized_view"), "{python}");
     // What a docstring says is no read.
     for doc in [
         "\"\"\"Ingest from stream events.\"\"\"",
@@ -743,6 +789,8 @@ fn a_name_the_file_explains_is_followed() {
         "c = d == x",
         "f(d=x)",
         "class A: d = 1",
+        "with x as d.b: pass",
+        "with x as d[0]: pass",
     ] {
         let python = format!(
             "import dlt\nd = spark.readStream.table('s')\n@dlt.table\ndef a(x, c):\n    {set}\n    return spark.table('t').join(d)\n"

@@ -159,6 +159,8 @@ pub(super) struct Names {
     methods: BTreeSet<String>,
     /// Whether `setattr` with a computed name, `vars(...)` or `__dict__` may do the same to any name.
     patched: bool,
+    /// Whether `globals()` or `exec(...)` may give any variable of the file another value.
+    computed: bool,
     /// Imported names, and whether they come from one of [`MODULES`].
     imported: BTreeMap<String, bool>,
     /// Whether a name that is not found comes from one of [`MODULES`], imported with `*`.
@@ -188,7 +190,21 @@ impl File<'_> {
             .last()
             .unwrap_or(def);
         // The parameters are part of it, for a body on the same line.
-        def.tokens.start + 2..end.tokens.end
+        let start = def.tokens.start + usize::from(self.is_async_def(def.tokens.start));
+        start + 2..end.tokens.end
+    }
+
+    fn is_async_def(&self, at: usize) -> bool {
+        self.word(at) == "async" && self.word(at + 1) == "def"
+    }
+
+    /// The `(` of the parameters of a function whose name ends before `at`: `def a[T](b)` has types first.
+    fn parameters_open(&self, at: usize) -> usize {
+        if self.symbol(at, b'[') {
+            self.after_bracket(at)
+        } else {
+            at
+        }
     }
 
     pub(super) fn names(&self) -> Names {
@@ -207,6 +223,9 @@ impl File<'_> {
                 },
                 "__dict__" => names.patched = true,
                 "vars" if self.symbol(i + 1, b'(') => names.patched = true,
+                "globals" | "exec" if self.symbol(i + 1, b'(') && !self.after_dot(i) => {
+                    names.computed = true;
+                }
                 _ => {}
             }
         }
@@ -216,7 +235,7 @@ impl File<'_> {
             if let Some(&last) = self.equals(&line.tokens).last() {
                 // Also `a.b, c.d = ...` and `a.b: T = ...`.
                 let set = (start..last).filter(|&i| {
-                    self.after_dot(i) && ![b'.', b'(', b'['].iter().any(|&s| self.symbol(i + 1, s))
+                    self.after_dot(i) && !b".([".iter().any(|&s| self.symbol(i + 1, s))
                 });
                 names.attached.extend(set.map(|i| self.word(i).to_owned()));
             }
@@ -324,12 +343,8 @@ impl File<'_> {
     /// Whether the word at `from` starts a statement as a keyword. `match` and `case` may also be variables.
     fn is_head(&self, from: usize) -> bool {
         let first = self.word(from);
-        let variable = || {
-            self.updates(from + 1)
-                || [b'=', b'.', b',', b':']
-                    .iter()
-                    .any(|&s| self.symbol(from + 1, s))
-        };
+        let variable =
+            || self.updates(from + 1) || b"=.,:".iter().any(|&s| self.symbol(from + 1, s));
         KEYWORDS.contains(&first) || (matches!(first, "match" | "case") && !variable())
     }
 
@@ -342,8 +357,11 @@ impl File<'_> {
     }
 
     /// Names that a line may set and [`File::targets`] does not see: `if a: b = ...`, `a = b = ...`, `a = 1; b = ...`,
-    /// `a.b, c = ...`, `[a, b] = ...`, `with a as b` and `(a := ...)`. It may name too many.
+    /// `a.b, c = ...`, `[a, b] = ...`, `with a as b`, `case a:` and `(a := ...)`. It may name too many.
     fn also_set(&self, line: &Range<usize>) -> Vec<String> {
+        if self.word(line.start) == "case" && self.is_head(line.start) {
+            return self.words(line).collect();
+        }
         let equals = self.equals(line);
         let mut set = Vec::new();
         for i in line.clone() {
@@ -459,7 +477,7 @@ impl File<'_> {
                 i = self.after_bracket(i).max(i + 1);
                 continue;
             }
-            let part = [b'.', b'[', b'('].iter().any(|&s| self.symbol(i + 1, s));
+            let part = b".[(".iter().any(|&s| self.symbol(i + 1, s));
             if self.word(i) == name && !self.after_dot(i) && !part {
                 return true;
             }
@@ -497,9 +515,11 @@ impl File<'_> {
                 found = found.max(Local::Part);
             }
             // `class A: b = 1` sets no variable of this function.
-            let other = first == "class" || (first == "async" && self.word(start + 1) == "def");
-            let set = if first == "def" {
-                self.arguments(start + 2).iter().any(|a| {
+            let other = first == "class";
+            let is_async = self.is_async_def(start);
+            let set = if first == "def" || is_async {
+                let open = self.parameters_open(start + 2 + usize::from(is_async));
+                self.arguments(open).iter().any(|a| {
                     (a.tokens.start..a.tokens.end)
                         .find(|&i| self.is_name(i))
                         .is_some_and(|i| self.word(i) == name)
@@ -509,7 +529,11 @@ impl File<'_> {
                     || (!other && self.assigns(&line.tokens, name))
                     || line.tokens.clone().any(|i| {
                         (self.word(i) == "as"
-                            && (self.word(i + 1) == name
+                            && ((self.word(i + 1) == name
+                                // `with a as b.c` sets no variable.
+                                && !b".[("
+                                    .iter()
+                                    .any(|&s| self.symbol(i + 2, s)))
                                 || ((self.symbol(i + 1, b'(') || self.symbol(i + 1, b'['))
                                     && self.is_target(&(i + 1..self.after_bracket(i + 1)), name))))
                             || (self.word(i) == name
@@ -560,7 +584,12 @@ impl File<'_> {
                 // A text on a line of its own describes the function.
                 (_, Some(Kind::Text { .. })) if self.alone(i) => Reads::Nothing,
                 (_, Some(Kind::Text { body, .. })) => {
-                    match sql::reads_stream(self.source.get(body.clone()).unwrap_or_default()) {
+                    let text = self.source.get(body.clone()).unwrap_or_default();
+                    match sql::reads_stream(text) {
+                        // `"SELECT * FROM " + "STREAM" + "(a)"`. Elsewhere the bare word is no SQL.
+                        _ if text.eq_ignore_ascii_case("STREAM") && self.is_joined(i) => {
+                            Reads::Unsure
+                        }
                         Some(true) => Reads::Stream,
                         Some(false) => Reads::Nothing,
                         None => Reads::Unsure,
@@ -585,6 +614,15 @@ impl File<'_> {
             };
         }
         found
+    }
+
+    /// Whether the text at `at` is one part of a longer one.
+    fn is_joined(&self, at: usize) -> bool {
+        [at.checked_sub(1), Some(at + 1)]
+            .into_iter()
+            .flatten()
+            .filter_map(|i| self.tokens.get(i))
+            .any(|t| matches!(t.kind, Kind::Text { .. } | Kind::Symbol(b'+')))
     }
 
     /// Whether the token is a line of its own.
@@ -630,10 +668,11 @@ impl File<'_> {
         }
         // The type and the value of a parameter, as in `def a(b=b):`, are looked up outside the function.
         let head = body.start.checked_sub(2);
+        let open = self.parameters_open(body.start);
         let signature = head.is_some_and(|i| self.word(i) == "def")
-            && at < self.after_bracket(body.start)
+            && at < self.after_bracket(open)
             && !self
-                .arguments(body.start)
+                .arguments(open)
                 .iter()
                 .any(|a| a.tokens.clone().find(|&i| self.is_name(i)) == Some(at));
         let local = if signature {
@@ -672,9 +711,6 @@ impl File<'_> {
         let found = match names.bodies.get(name) {
             // One of two values: `except ImportError:` before the `def`, or `load = wrap(load)` after it.
             Some(_) if rebound || value.is_some() || import.is_some() => return Reads::Unsure,
-            None if PLAIN.contains(&name) && !rebound && value.is_none() && import.is_none() => {
-                return Reads::Nothing;
-            }
             // A variable of a function around this one: its value comes from the caller.
             _ if self
                 .around(body, names)
@@ -682,6 +718,10 @@ impl File<'_> {
             {
                 return Reads::Unsure;
             }
+            None if PLAIN.contains(&name) && !rebound && value.is_none() && import.is_none() => {
+                return Reads::Nothing;
+            }
+            _ if names.computed && import != Some(&true) => return Reads::Unsure,
             Some(bodies) => bodies,
             None if rebound => return Reads::Unsure,
             None => match (value, import) {
