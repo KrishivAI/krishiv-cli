@@ -378,9 +378,45 @@ fn a_name_the_file_does_not_explain_is_not_taken_for_a_batch() {
             "if x:\n    e = spark.read.table('a')\nelse:\n    e = spark.readStream.table('a')",
             "e",
         ),
+        ("from helpers import load", "load(mode='x')"),
+        (
+            "from helpers import load",
+            "load(1, 2) if x == 1 else load(flag=True)",
+        ),
+        (
+            "e = None\ndef start():\n    global e\n    e = spark.readStream.table('e')",
+            "e",
+        ),
+        ("e = None\nif x: e = load()", "e"),
+        ("e = None\nf = e = load()", "e"),
+        ("e = None\nn = 1; e = load()", "e"),
+        ("e = None\nwith load() as e: pass", "e"),
+        ("e = None\nprint(e := load())", "e"),
+        ("e = spark.readStream.table('e')", "[e for e in x][0]"),
+        ("from helpers import e", "(lambda a=e: a)()"),
+        (
+            "from helpers import load as format\nformat = load()",
+            "format",
+        ),
     ] {
         let python = joined(before, expression);
         assert!(text(&python).contains("\n@dlt.table\n"), "{python}");
+        assert_eq!(
+            with(Outcome::NotRecognised, &python),
+            ["dlt.table"],
+            "{python}"
+        );
+    }
+    // The name stands in a statement of its own, where `=` and `==` do not make it a variable.
+    for body in [
+        "return load(mode='x')",
+        "return load == other",
+        "if load == None:\n        return 1",
+        "global e\n    e = e.where('a')\n    return e",
+    ] {
+        let python = format!(
+            "import dlt\nfrom helpers import load, other\ne = spark.readStream.table('e')\n@dlt.table\ndef a():\n    {body}\n"
+        );
         assert_eq!(
             with(Outcome::NotRecognised, &python),
             ["dlt.table"],
@@ -417,6 +453,22 @@ fn a_name_the_file_explains_is_followed() {
             "spark.table('x').hint(t)",
             "materialized_view",
         ),
+        (
+            "spark = SparkSession.builder.getOrCreate()\nspark.conf.set('a', 'b')\nfrom pyspark.sql import SparkSession",
+            "spark.table('x')",
+            "materialized_view",
+        ),
+        (
+            "total: int = 1\ntotal += 1\ndef last(df, n: int = 2) -> int:\n    n *= 2\n    return df.limit(n)",
+            "last(spark.table('x'), total)",
+            "materialized_view",
+        ),
+        (
+            "df = spark.table('y')\ndef same(df):\n    return df",
+            "same(spark.table('x'))",
+            "materialized_view",
+        ),
+        ("format = spark.readStream.table('e')", "format", "table"),
     ] {
         let python = joined(before, expression);
         assert!(

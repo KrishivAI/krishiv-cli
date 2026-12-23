@@ -10,43 +10,19 @@ use std::{
 use super::{Api, File, Reads, Use};
 use crate::{py_lex::Kind, sql};
 
-/// Names that hold no stream: Python's words and built-in functions, and what Databricks and Spark define.
-const PLAIN: [&str; 78] = [
-    "False",
-    "None",
-    "True",
-    "and",
-    "as",
-    "assert",
-    "async",
-    "await",
-    "break",
-    "class",
-    "continue",
-    "def",
-    "del",
-    "elif",
-    "else",
-    "except",
-    "finally",
-    "for",
-    "from",
-    "global",
-    "if",
-    "import",
-    "in",
-    "is",
-    "lambda",
-    "nonlocal",
-    "not",
-    "or",
-    "pass",
-    "raise",
-    "return",
-    "try",
-    "while",
-    "with",
-    "yield",
+/// Python's own words. None can be a variable.
+const KEYWORDS: [&str; 35] = [
+    "False", "None", "True", "and", "as", "assert", "async", "await", "break", "class", "continue",
+    "def", "del", "elif", "else", "except", "finally", "for", "from", "global", "if", "import",
+    "in", "is", "lambda", "nonlocal", "not", "or", "pass", "raise", "return", "try", "while",
+    "with", "yield",
+];
+
+/// What Databricks defines in every file. A file that sets one of them again means the same thing.
+const SESSION: [&str; 4] = ["spark", "sc", "dbutils", "display"];
+
+/// Python's built-in names, unless the file gives one another value.
+const PLAIN: [&str; 39] = [
     "abs",
     "all",
     "any",
@@ -86,10 +62,6 @@ const PLAIN: [&str; 78] = [
     "ValueError",
     "__file__",
     "__name__",
-    "spark",
-    "sc",
-    "dbutils",
-    "display",
 ];
 
 /// Modules that give no stream by themselves. Their streams are read through `readStream` or `read_stream`.
@@ -157,12 +129,22 @@ pub(super) struct Names {
     bodies: BTreeMap<String, Vec<Range<usize>>>,
     /// The values given to variables outside functions.
     values: BTreeMap<String, Vec<Range<usize>>>,
-    /// Variables outside functions that something may change in place.
+    /// Variables outside functions that may have another value than in `values`: changed in place, set by a function,
+    /// or set in the middle of a line.
     changed: BTreeSet<String>,
     /// Imported names, and whether they come from one of [`MODULES`].
     imported: BTreeMap<String, bool>,
     /// Whether a name that is not found comes from one of [`MODULES`], imported with `*`.
     star: bool,
+}
+
+/// In how much of a function a name is its own variable.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Local {
+    No,
+    /// In a comprehension, a `lambda` or a function within it.
+    Part,
+    Whole,
 }
 
 impl File<'_> {
@@ -206,6 +188,9 @@ impl File<'_> {
             {
                 names.changed.insert(first.to_owned());
             }
+            if matches!(first, "global" | "nonlocal") {
+                names.changed.extend(self.words(&line.tokens));
+            }
             if start < inside {
                 continue;
             }
@@ -213,6 +198,7 @@ impl File<'_> {
                 inside = self.body(at).end;
                 continue;
             }
+            names.changed.extend(self.also_set(&line.tokens));
             let (targets, value) = self.targets(&line.tokens);
             for target in targets {
                 let values = names.values.entry(target.to_owned()).or_default();
@@ -223,9 +209,51 @@ impl File<'_> {
         names
     }
 
+    fn words(&self, tokens: &Range<usize>) -> impl Iterator<Item = String> {
+        let names = tokens.clone().filter(|&i| self.is_name(i));
+        names.map(|i| self.word(i).to_owned())
+    }
+
+    /// Names that a line may set and [`File::targets`] does not see: `if a: b = ...`, `a = b = ...`, `a = 1; b = ...`,
+    /// `with a as b` and `(a := ...)`. It may name too many.
+    fn also_set(&self, line: &Range<usize>) -> Vec<String> {
+        let mut equals = Vec::new();
+        let mut set = Vec::new();
+        let mut i = line.start;
+        while i < line.end {
+            if self.symbol(i, b'=') {
+                equals.push(i);
+            }
+            i = match self.tokens.get(i).map(|t| &t.kind) {
+                Some(Kind::Symbol(b'(' | b'[' | b'{')) => self.after_bracket(i).max(i + 1),
+                _ => i + 1,
+            };
+        }
+        for i in line.clone() {
+            if self.word(i) == "as" {
+                set.extend(self.words(&(i + 1..line.end)));
+            } else if self.word(i + 1) == ":=" {
+                set.push(self.word(i).to_owned());
+            }
+        }
+        let first = if KEYWORDS.contains(&self.word(line.start)) {
+            Some(line.start)
+        } else {
+            equals.first().copied()
+        };
+        if let (Some(first), Some(&last)) = (first, equals.last()) {
+            set.extend(self.words(&(first..last)));
+        }
+        set
+    }
+
     /// The names that a line gives a value, and that value: `a = ...`, `a, b = ...`, `a += ...` or `for a in ...`.
     fn targets(&self, line: &Range<usize>) -> (Vec<&str>, Range<usize>) {
-        let looped = self.word(line.start) == "for";
+        let first = self.word(line.start);
+        let looped = first == "for";
+        if !looped && KEYWORDS.contains(&first) {
+            return (Vec::new(), 0..0);
+        }
         let mut names = Vec::new();
         for i in line.start + usize::from(looped)..line.end {
             match self.tokens.get(i).map(|t| &t.kind) {
@@ -233,14 +261,21 @@ impl File<'_> {
                     return (names, i + 1..line.end);
                 }
                 Some(Kind::Name) => names.push(self.word(i)),
+                // `a(b, c=...)` is a call.
+                Some(Kind::Symbol(b'(')) if self.is_name(i.saturating_sub(1)) && i > line.start => {
+                    break;
+                }
                 Some(Kind::Symbol(b',' | b'(' | b')' | b'*')) => {}
                 // `a: DataFrame = ...` has its type in the value, which reads nothing.
-                Some(Kind::Symbol(b'=' | b':') | Kind::Compound) if !looped => {
+                Some(Kind::Symbol(b'=' | b':')) if !looped => {
                     return (names, i + 1..line.end);
                 }
-                // `a += ...` and the like, whose operator may be two tokens.
-                Some(Kind::Symbol(_)) if self.symbol(i + 1, b'=') => {
-                    return (names, i + 2..line.end);
+                // `a += ...` and the like, but no comparison.
+                Some(Kind::Compound)
+                    if !looped
+                        && !matches!(self.word(i), "==" | "!=" | "<=" | ">=" | "->" | ":=") =>
+                {
+                    return (names, i + 1..line.end);
                 }
                 _ => break,
             }
@@ -248,39 +283,64 @@ impl File<'_> {
         (Vec::new(), 0..0)
     }
 
-    /// Whether `name` is a parameter or variable of the function with this body.
-    fn is_local(&self, body: &Range<usize>, name: &str) -> bool {
+    /// Where `name` is a parameter or variable of the function with this body.
+    fn local(&self, body: &Range<usize>, name: &str) -> Local {
         let lines = self
             .lines
             .iter()
-            .filter(|l| l.tokens.start < body.end && l.tokens.end > body.start);
-        for line in lines {
+            .enumerate()
+            .filter(|(_, l)| l.tokens.start < body.end && l.tokens.end > body.start);
+        let mut found = Local::No;
+        // The end of a function within this one.
+        let mut inside = 0;
+        for (at, line) in lines {
             let start = line.tokens.start;
-            let def = self.word(start) == "def";
-            if def
-                && self.arguments(start + 2).iter().any(|a| {
+            let first = self.word(start);
+            if matches!(first, "global" | "nonlocal")
+                && line.tokens.clone().any(|i| self.word(i) == name)
+            {
+                return Local::No;
+            }
+            let own = start < body.start;
+            if !own && start >= inside && matches!(first, "def" | "class" | "async") {
+                inside = self.body(at).end;
+            }
+            let set = if first == "def" {
+                self.arguments(start + 2).iter().any(|a| {
                     (a.tokens.start..a.tokens.end)
                         .find(|&i| self.is_name(i))
                         .is_some_and(|i| self.word(i) == name)
                 })
-            {
-                return true;
-            }
-            if !def && self.targets(&line.tokens).0.contains(&name) {
-                return true;
+            } else {
+                self.targets(&line.tokens).0.contains(&name)
+                    || line.tokens.clone().any(|i| {
+                        (self.word(i) == "as" && self.word(i + 1) == name)
+                            || (self.word(i) == name
+                                && !self.after_dot(i)
+                                && self.word(i + 1) == ":=")
+                    })
+            };
+            if set {
+                found = found.max(if own || start >= inside {
+                    Local::Whole
+                } else {
+                    Local::Part
+                });
             }
         }
-        // `for a in`, `as a`, `lambda a:` and `a := ...` within a line.
-        body.clone().any(|i| match self.word(i) {
-            "as" => self.word(i + 1) == name,
-            word @ ("for" | "lambda") => {
-                let end = if word == "for" { "in" } else { ":" };
-                (i + 1..body.end)
-                    .take_while(|&j| self.word(j) != end)
-                    .any(|j| self.word(j) == name)
-            }
-            word => word == name && !self.after_dot(i) && self.word(i + 1) == ":=",
-        })
+        // `for a in` and `lambda a:` within a line.
+        let part = body.clone().any(|i| {
+            let end = match self.word(i) {
+                "for" => "in",
+                "lambda" => ":",
+                _ => return false,
+            };
+            (i + 1..body.end)
+                .take_while(|&j| self.word(j) != end)
+                // `lambda a=b:` names `a` only.
+                .any(|j| self.word(j) == name && !self.symbol(j - 1, b'='))
+        });
+        found.max(if part { Local::Part } else { Local::No })
     }
 
     /// What code reads, in itself or in the names of the file it uses.
@@ -340,17 +400,50 @@ impl File<'_> {
         // `name=` is a keyword or the start of an assignment.
         if (method && !self.symbol(at + 1, b'('))
             || self.symbol(at + 1, b'=')
-            || (!method && self.is_local(body, name) && !names.bodies.contains_key(name))
+            || KEYWORDS.contains(&name)
+            || (!method && SESSION.contains(&name))
         {
             return Reads::Nothing;
         }
+        let local = if method || names.bodies.contains_key(name) {
+            Local::No
+        } else {
+            self.local(body, name)
+        };
+        let outside = names.values.contains_key(name) || names.imported.get(name) == Some(&false);
+        match local {
+            Local::No => self.file_reads(at, body, names, uses, seen),
+            // Elsewhere in the body the name stands for the file's variable.
+            Local::Part
+                if outside && self.file_reads(at, body, names, uses, seen) > Reads::Batch =>
+            {
+                Reads::Unsure
+            }
+            Local::Part | Local::Whole => Reads::Nothing,
+        }
+    }
+
+    /// What the function, variable or import of the file with the name at `at` reads.
+    fn file_reads(
+        &self,
+        at: usize,
+        body: &Range<usize>,
+        names: &Names,
+        uses: &[Use],
+        seen: &mut Vec<String>,
+    ) -> Reads {
+        let name = self.word(at);
+        let method = self.after_dot(at);
         let found = match names.bodies.get(name) {
             Some(bodies) => bodies,
-            None if method || PLAIN.contains(&name) => return Reads::Nothing,
+            None if method => return Reads::Nothing,
+            None if PLAIN.contains(&name) && !names.values.contains_key(name) => {
+                return Reads::Nothing;
+            }
             // A variable of a function around this one: its value comes from the caller.
             None if self
                 .around(body, names)
-                .any(|outer| self.is_local(outer, name)) =>
+                .any(|outer| self.local(outer, name) != Local::No) =>
             {
                 return Reads::Unsure;
             }
