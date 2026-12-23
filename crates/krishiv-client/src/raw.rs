@@ -169,7 +169,9 @@ pub(crate) fn call(args: &ApiArgs, env: &StoreEnv, io: &mut Io<'_>) -> Result<()
     let url = format!("{}{path}", client.base().to_url());
 
     if args.dry_run {
-        let _ = writeln!(io.out, "{} {url}", method.name());
+        writeln!(io.out, "{} {url}", method.name())
+            .and_then(|()| io.out.flush())
+            .map_err(|e| write_failed(&e))?;
         if let Some(body) = &body {
             print_body(body, io)?;
         }
@@ -392,7 +394,11 @@ fn print_body(body: &[u8], io: &mut Io<'_>) -> Result<(), PlatformError> {
     };
     written
         .and_then(|()| io.out.flush())
-        .map_err(|e| PlatformError::Other(format!("writing the answer: {e}")))
+        .map_err(|e| write_failed(&e))
+}
+
+fn write_failed(error: &std::io::Error) -> PlatformError {
+    PlatformError::Other(format!("writing the answer: {error}"))
 }
 
 #[cfg(test)]
@@ -422,12 +428,15 @@ mod tests {
         terminal: bool,
         can_ask: bool,
         input: &'static str,
+        /// Stdout takes nothing.
+        closed: bool,
     }
 
     const PIPED: Setup = Setup {
         terminal: false,
         can_ask: false,
         input: "",
+        closed: false,
     };
 
     fn run_with(setup: &Setup, args: &[&str], replies: Vec<Reply>) -> Ran {
@@ -447,9 +456,10 @@ mod tests {
             .unwrap();
         let (mut out, mut err) = (Vec::new(), Vec::new());
         let mut input = setup.input.as_bytes();
+        let mut nowhere: &mut [u8] = &mut [];
         let mut io = Io {
             input: &mut input,
-            out: &mut out,
+            out: if setup.closed { &mut nowhere } else { &mut out },
             err: &mut err,
             out_is_terminal: setup.terminal,
             can_ask: setup.can_ask,
@@ -602,6 +612,21 @@ mod tests {
         let ran = run(&["POST", "/a", "-n", "--field", "f=1"], vec![]);
         assert!(ran.out.ends_with("/a\n{\"f\":\"1\"}"), "{}", ran.out);
         assert!(ran.requests.is_empty());
+    }
+
+    #[test]
+    fn a_dry_run_that_cannot_be_written_fails() {
+        let setup = Setup {
+            closed: true,
+            ..PIPED
+        };
+        let ran = run_with(&setup, &["GET", "/a", "--dry-run"], vec![]);
+        assert_ne!(ran.code, 0);
+        assert!(
+            ran.message.contains("writing the answer"),
+            "{}",
+            ran.message
+        );
     }
 
     #[test]
