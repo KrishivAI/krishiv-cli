@@ -1,0 +1,9 @@
+format: 1
+project: {{project}}
+
+# Where `krishiv plan` and `krishiv deploy` go. Set your platform's address and workspace.
+targets:
+  staging: { platform: https://krishiv.example.com, workspace: staging, default: true }
+
+# What the project owns: schema/, table/, compute/, job/ and secret/ entries.
+resources: {}
