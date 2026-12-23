@@ -24,6 +24,12 @@ krishiv logout                               # revokes the token on the platform
 Exit codes: 0 done, 1 failed, 2 usage, 3 not run (a rate limit or quota), 4 not signed in or denied, 5 not
 found, 6 conflict. With `--json`, an error is one JSON object on stderr. Known limit: no HTTP(S) proxy support yet.
 
+## Guides
+
+- [Set up a platform on one machine](docs/cli/platform-setup.md)
+- [Sign in to a platform](docs/cli/login.md)
+- [Work with a project](docs/cli/projects.md)
+
 ## Building
 
 ```text
