@@ -390,6 +390,7 @@ fn a_name_the_file_does_not_explain_is_not_taken_for_a_batch() {
         ("e = None\nif x: e = load()", "e"),
         ("e = None\nf = e = load()", "e"),
         ("e = None\nn = 1; e = load()", "e"),
+        ("e = None\nimport json; e = load()", "e"),
         ("e = None\nwith load() as e: pass", "e"),
         ("e = None\nprint(e := load())", "e"),
         ("e = spark.readStream.table('e')", "[e for e in x][0]"),
@@ -511,6 +512,16 @@ fn a_name_the_file_explains_is_followed() {
             "materialized_view",
         ),
         ("format = spark.readStream.table('e')", "format", "table"),
+        (
+            "from pyspark.sql import functions as F\nimport pyspark.sql.types as T",
+            "spark.table('x').orderBy(F.col('id')).to(T.StructType())",
+            "materialized_view",
+        ),
+        (
+            "import logging\nlog = logging.getLogger('a')\ndef load():\n    log.info('load')\n    return spark.table('x')",
+            "load()",
+            "materialized_view",
+        ),
         (
             "from functools import lru_cache\nfrom pyspark.sql.functions import *\n@lru_cache(maxsize=1)\ndef load():\n    return spark.read.table('a').where(col('b') > lit(1))",
             "load()",

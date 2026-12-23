@@ -133,6 +133,9 @@ const NO_TABLES: [&str; 27] = [
 /// Methods that change a list, a set or a dictionary in place.
 const MUTATORS: [&str; 6] = ["add", "append", "extend", "insert", "setdefault", "update"];
 
+/// Methods of a logger. They change nothing.
+const LOGS: [&str; 6] = ["critical", "debug", "error", "exception", "info", "warning"];
+
 /// How many names are followed for one function. Past it the reader gives up.
 const MAX_NAMES: usize = 200;
 
@@ -208,8 +211,14 @@ impl File<'_> {
                     Some(false) => unknown_star = true,
                     None => {}
                 }
+                // `import a as b` is no other value; `import a; b = ...` may be.
+                if !line.tokens.clone().any(|i| self.symbol(i, b';')) {
+                    continue;
+                }
             }
-            if self.is_name(start) && (self.symbol(start + 1, b'.') || self.symbol(start + 1, b'['))
+            if self.is_name(start)
+                && (self.symbol(start + 1, b'.') || self.symbol(start + 1, b'['))
+                && !LOGS.contains(&self.word(start + 2))
             {
                 names.changed.insert(first.to_owned());
             }
