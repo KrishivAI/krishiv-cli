@@ -46,12 +46,13 @@ documentation no longer describes.
 
 `Project::convert` reads one of these, and `krishiv convert <FILE> [DIR]` is the command for it:
 
-- a Databricks bundle: its folder, or `databricks.yml`;
+- a Databricks bundle: its folder, or its `databricks.yml` or `databricks.yaml`;
 - the settings of one pipeline, as YAML or as the JSON the Databricks API returns;
-- a `.py` or `.sql` file, or a folder of them.
+- a `.py` or `.sql` file, or a folder of them. Settings files in such a folder are not read, only reported.
 
 The result is a project folder with one pipeline folder each, the checks beside them, and the report as
-`migration-report.md` and `migration-report.json`. Only files in the input's own folder are read. A notebook has to be
+`migration-report.md` and `migration-report.json`. Only files in the input's own folder are read; links, hidden files and
+folders, and a project that this converter wrote there are left out. A notebook has to be
 exported as a source file first.
 
 `--check` prints the report and writes nothing. The exit code is 0, 1 when the command failed or `--check` found

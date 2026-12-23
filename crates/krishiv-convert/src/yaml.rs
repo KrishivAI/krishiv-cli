@@ -4,6 +4,8 @@
 //! Mappings with plain keys, lists and scalars are read. Anchors, aliases, tags, duplicate keys and a second
 //! document are refused with their line: guessing at them could change a setting without a word.
 
+use std::collections::BTreeMap;
+
 use saphyr_parser::{Event, Parser, ScalarStyle};
 
 /// Deeper nesting than any bundle needs; bounds the recursion on hostile input.
@@ -143,6 +145,7 @@ impl<'a> Events<'a> {
 
     fn map(&mut self, depth: usize) -> Result<Value, Fault> {
         let mut entries: Vec<Entry> = Vec::new();
+        let mut lines: BTreeMap<String, usize> = BTreeMap::new();
         loop {
             let event = self.next()?;
             if event == Event::MappingEnd {
@@ -152,10 +155,10 @@ impl<'a> Events<'a> {
             let (Value::Plain(name) | Value::Quoted(name)) = key.value else {
                 return Err(Fault::new(key.line, "a key must be text"));
             };
-            if let Some(first) = entries.iter().find(|e| e.key == name) {
+            if let Some(first) = lines.insert(name.clone(), key.line) {
                 return Err(Fault::new(
                     key.line,
-                    format!("`{name}` is already set on line {}", first.line),
+                    format!("`{name}` is already set on line {first}"),
                 ));
             }
             let event = self.next()?;

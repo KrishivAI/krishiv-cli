@@ -1,5 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0
 //! Whole inputs: bundles, settings files, source files and folders.
+#![expect(
+    clippy::unwrap_used,
+    reason = "helpers of tests, which the clippy setting for tests does not cover"
+)]
 
 use std::fs;
 use std::path::Path;
@@ -74,7 +78,7 @@ fn a_bundle() {
             "pipelines/daily_sales/src/daily.sql",
         ]
     );
-    assert!(project.files["krishiv.yaml"].contains("project: shop\n"));
+    assert!(project.files["krishiv.yaml"].contains("project: \"shop\"\n"));
     assert!(
         project.files["krishiv.yaml"]
             .contains("pipeline/daily_sales: { spec: pipelines/daily_sales/spark-pipeline.yml }")
@@ -92,6 +96,7 @@ fn a_bundle() {
         ("${var.region}", Outcome::NotTranslated),
         ("configuration.token", Outcome::NotTranslated),
         ("libraries.jar", Outcome::NotTranslated),
+        ("../more/**", Outcome::Different),
     ] {
         assert_eq!(outcome(&project, construct), expected, "{construct}");
     }
@@ -169,9 +174,120 @@ fn a_folder_is_one_pipeline() {
 }
 
 #[test]
+fn settings_in_a_folder_of_sources_are_reported() {
+    let settings = "{\"spec\": {\"catalog\": \"main\", \"libraries\": []}}";
+    let dir = folder(&[
+        ("a.sql", TABLE),
+        ("pipeline.json", settings),
+        ("app/databricks.yml", "bundle: {name: x}\n"),
+        ("more.yaml", "resources: {pipelines: {x: {}}}\n"),
+        ("tsconfig.json", "{\"include\": [\"src\"]}"),
+        ("template.yml", "a: {{ x }}\nb: [\n"),
+    ]);
+    let project = Project::convert(dir.path(), &options()).unwrap();
+    for name in ["pipeline.json", "databricks.yml", "more.yaml"] {
+        assert_eq!(outcome(&project, name), Outcome::NotTranslated, "{name}");
+    }
+    let files: Vec<_> = project
+        .report
+        .entries
+        .iter()
+        .map(|e| e.file.as_str())
+        .collect();
+    assert!(!files.contains(&"tsconfig.json") && !files.contains(&"template.yml"));
+    assert!(files.contains(&"app/databricks.yml") && files.contains(&"."));
+
+    fs::remove_file(dir.path().join("a.sql")).unwrap();
+    let error = Project::convert(dir.path(), &options()).unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("app/databricks.yml: these settings"),
+        "{error}"
+    );
+}
+
+#[test]
+fn a_converted_project_in_the_folder_is_not_converted_again() {
+    let dir = folder(&[("a.sql", TABLE)]);
+    let first = Project::convert(dir.path(), &options()).unwrap();
+    first.write(&dir.path().join("shop")).unwrap();
+    assert_eq!(Project::convert(dir.path(), &options()).unwrap(), first);
+}
+
+#[test]
+fn a_value_of_the_wrong_shape_is_reported() {
+    let dir = folder(&[(
+        "databricks.yaml",
+        "bundle: shop\ninclude: resources/*.yml\nvariables: [a]\nresources:\n  jobs: {}\n  pipelines:\n    none:\n    list: []\n    \
+         text:\n      libraries: a.sql\n      configuration: 1\n      clusters: {}\n    bare:\n      libraries: [a.sql]\n",
+    )]);
+    let project = Project::convert(dir.path(), &options()).unwrap();
+    let mut found: Vec<_> = project
+        .report
+        .entries
+        .iter()
+        .filter(|e| e.outcome == Outcome::NotRecognised)
+        .map(|e| (e.line, e.construct.as_str()))
+        .collect();
+    found.sort_unstable();
+    assert_eq!(
+        found,
+        [
+            (1, "bundle"),
+            (2, "include"),
+            (3, "variables"),
+            (8, "the pipeline"),
+            (10, "libraries"),
+            (11, "configuration"),
+            (12, "clusters"),
+            (14, "libraries"),
+        ]
+    );
+    let empty = project
+        .report
+        .entries
+        .iter()
+        .filter(|e| e.note.contains("the new pipeline is empty"));
+    assert_eq!(empty.count(), 4);
+}
+
+#[test]
+fn a_bundle_of_several_files() {
+    let one = "variables: {day: {default: x}}\nresources: {pipelines: {A: {libraries: [{file: {path: ../a.sql}}]}}}\n";
+    let dir = folder(&[
+        (
+            "databricks.yml",
+            "bundle: {name: null}\ninclude: [\"*.yml\", \"r/*\", gone/*.yml]\nvariables: {day: {default: y}}\n",
+        ),
+        ("r/1.yml", one),
+        ("r/2.yml", &one.replace("variables", "sync")),
+        ("r/notes.md", "* text\n: ["),
+        ("a.sql", TABLE),
+    ]);
+    let project = Project::convert(dir.path(), &options()).unwrap();
+    assert_eq!(
+        outcome(&project, "include: gone/*.yml"),
+        Outcome::NotTranslated
+    );
+    assert_eq!(outcome(&project, "r/notes.md"), Outcome::NotRecognised);
+    assert_eq!(outcome(&project, "a"), Outcome::Different);
+    assert!(project.files.contains_key("pipelines/a_2/a.sql"));
+    let day: Vec<_> = project
+        .report
+        .entries
+        .iter()
+        .filter(|e| e.construct == "variables.day" && e.outcome == Outcome::NotTranslated)
+        .map(|e| e.file.as_str())
+        .collect();
+    assert_eq!(day, ["r/1.yml"]);
+}
+
+#[test]
 fn what_cannot_be_converted() {
     let dir = folder(&[
         ("empty/readme.txt", ""),
+        ("notebooks/a.ipynb", "{}"),
         ("other.yml", "a: 1\n"),
         ("alias.yml", "libraries: &a []\nname: *a\n"),
         ("a.ipynb", "{}"),
@@ -179,6 +295,7 @@ fn what_cannot_be_converted() {
     ]);
     for (input, expected) in [
         ("empty", "no pipeline found"),
+        ("notebooks", "a.ipynb: a notebook file"),
         ("other.yml", "no pipeline found"),
         ("alias.yml", "alias.yml:1: "),
         ("a.ipynb", "export it from Databricks"),

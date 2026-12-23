@@ -5,13 +5,17 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 use std::io::Write as _;
 use std::path::{Component, Path, PathBuf};
+use std::rc::Rc;
 
 use crate::report::Notes;
 use crate::settings::{self, Bundle, Library, Settings};
 use crate::yaml::{Node, Value};
 use crate::{Check, Entry, Outcome, Report, convert_python, convert_sql};
 
-const BUNDLE_FILE: &str = "databricks.yml";
+const BUNDLE_FILES: [&str; 2] = ["databricks.yml", "databricks.yaml"];
+const REPORT_JSON: &str = "migration-report.json";
+/// A larger file in a folder of sources is data, not settings.
+const MAX_SETTINGS: u64 = 1 << 20;
 /// In a bundle, the folder that holds `databricks.yml`.
 const BUNDLE_ROOT: &str = "${workspace.file_path}/";
 
@@ -71,16 +75,17 @@ impl Project {
     /// When the input is none of these, holds nothing to convert, or cannot be read.
     pub fn convert(input: &Path, options: &Options) -> Result<Self, ConvertError> {
         let is_dir = std::fs::metadata(input).map_err(io(input))?.is_dir();
-        let bundle = input.join(BUNDLE_FILE);
+        let bundle = BUNDLE_FILES
+            .iter()
+            .map(|name| input.join(name))
+            .find(|path| path.is_file());
         let (root, file) = if !is_dir {
             (
                 input.parent().unwrap_or(Path::new("")),
                 Some(input.to_owned()),
             )
-        } else if bundle.is_file() {
-            (input, Some(bundle))
         } else {
-            (input, None)
+            (input, bundle)
         };
         let root = if root.as_os_str().is_empty() {
             Path::new(".")
@@ -101,10 +106,12 @@ impl Project {
             reported: BTreeSet::new(),
             keys: Vec::new(),
             storage: options.storage.clone(),
+            found: None,
         };
 
         let found = match &file {
             None => {
+                work.unread_settings()?;
                 let all = Library {
                     line: 1,
                     path: "**".into(),
@@ -119,6 +126,11 @@ impl Project {
                     .unwrap_or_default();
                 match extension(&name) {
                     "py" | "sql" => {
+                        // The folder around it is not searched.
+                        work.found = Some(Rc::new(Found {
+                            files: vec![name.clone()],
+                            links: Vec::new(),
+                        }));
                         work.plain(
                             folder.as_deref(),
                             Library {
@@ -139,16 +151,22 @@ impl Project {
             }
         };
         if work.keys.is_empty() {
+            let hint = work
+                .entries
+                .iter()
+                .find(|e| file.is_none() && e.file != ".");
+            let hint = hint.map(|e| format!("; {}: {}", e.file, e.note));
             return Err(ConvertError::Usage(format!(
-                "{}: no pipeline found",
-                input.display()
+                "{}: no pipeline found{}",
+                input.display(),
+                hint.unwrap_or_default()
             )));
         }
         let name = match &options.name {
-            Some(name) if identifier(name) == *name => name.clone(),
+            Some(name) if is_name(name) => name.clone(),
             Some(name) => {
                 return Err(ConvertError::Usage(format!(
-                    "`{name}` is not a project name: use lower-case letters, digits, `-` and `_`, a letter first"
+                    "`{name}` is not a project name: use lower-case letters, digits, `-` and `_`, a letter first, at most 63 characters"
                 )));
             }
             None => found.or(folder).unwrap_or_else(|| "converted".into()),
@@ -202,9 +220,37 @@ struct Work {
     /// The name of each pipeline in the project.
     keys: Vec<String>,
     storage: Option<String>,
+    /// What `walk` found, once it was needed.
+    found: Option<Rc<Found>>,
+}
+
+struct Found {
+    files: Vec<String>,
+    /// Not followed: they may lead out of the root.
+    links: Vec<String>,
 }
 
 impl Work {
+    /// Reports the bundles and pipeline settings in a folder that is converted as plain source files.
+    fn unread_settings(&mut self) -> Result<(), ConvertError> {
+        for file in &self.walk()?.files {
+            let name = file.rsplit('/').next().unwrap_or(file);
+            let small =
+                || std::fs::metadata(self.root.join(file)).is_ok_and(|m| m.len() <= MAX_SETTINGS);
+            let settings = BUNDLE_FILES.contains(&name)
+                || (matches!(extension(name), "yml" | "yaml" | "json")
+                    && small()
+                    // A file that is not valid YAML belongs to something else.
+                    && self.yaml(file).is_ok_and(|root| settings::holds_pipelines(&root)));
+            if settings {
+                let mut notes = Notes::new(file);
+                notes.add(1, name, Outcome::NotTranslated, "these settings are not read when a folder is given: convert again with this file as the input");
+                self.entries.extend(notes.finish());
+            }
+        }
+        Ok(())
+    }
+
     /// Source files without settings.
     fn plain(&mut self, name: Option<&str>, library: Library) -> Result<(), ConvertError> {
         let settings = Settings {
@@ -217,7 +263,11 @@ impl Work {
         // No settings file names these: each note is about the file itself.
         self.entries
             .extend(notes.finish().into_iter().map(|entry| Entry {
-                file: entry.construct.clone(),
+                file: if entry.construct == "**" {
+                    ".".into()
+                } else {
+                    entry.construct.clone()
+                },
                 ..entry
             }));
         if !sources.is_empty() {
@@ -250,10 +300,32 @@ impl Work {
             .map(|p| (file.to_owned(), p))
             .collect();
         for included in self.included(&bundle, file)? {
+            if !matches!(extension(&included), "yml" | "yaml" | "json") {
+                let mut notes = Notes::new(&included);
+                notes.add(
+                    1,
+                    &included,
+                    Outcome::NotRecognised,
+                    "`include` names it, but it is not a .yml, .yaml or .json file",
+                );
+                self.entries.extend(notes.finish());
+                continue;
+            }
             let mut notes = Notes::new(&included);
             let more = settings::bundle(self.yaml(&included)?, &mut notes);
+            for (name, value) in more.variables {
+                if bundle.variables.iter().any(|(n, _)| *n == name) {
+                    notes.add(
+                        value.line,
+                        format!("variables.{name}"),
+                        Outcome::NotTranslated,
+                        "another file sets it too: the first default is used",
+                    );
+                } else {
+                    bundle.variables.push((name, value));
+                }
+            }
             self.entries.extend(notes.finish());
-            bundle.variables.extend(more.variables);
             pipelines.extend(more.pipelines.into_iter().map(|p| (included.clone(), p)));
         }
         let mut known: Vec<(String, Node)> = bundle
@@ -277,20 +349,30 @@ impl Work {
         Ok(bundle.name.map(|name| identifier(&name)))
     }
 
-    /// The files that `include` names, `databricks.yml` itself aside.
-    fn included(&self, bundle: &Bundle, file: &str) -> Result<Vec<String>, ConvertError> {
+    /// The files that `include` names, the bundle file itself aside.
+    fn included(&mut self, bundle: &Bundle, file: &str) -> Result<Vec<String>, ConvertError> {
         if bundle.include.is_empty() {
             return Ok(Vec::new());
         }
-        let mut files = self.walk()?;
-        files.retain(|f| {
-            f != file
-                && bundle
-                    .include
-                    .iter()
-                    .any(|p| matches(p.trim_start_matches("./"), f))
-        });
-        Ok(files)
+        let found = self.walk()?;
+        let mut files = BTreeSet::new();
+        let mut notes = Notes::new(file);
+        for Library { line, path } in &bundle.include {
+            let pattern = path.trim_start_matches("./");
+            let before = files.len();
+            files.extend(found.files.iter().filter(|f| matches(pattern, f)).cloned());
+            if files.len() == before && !files.iter().any(|f| matches(pattern, f)) {
+                notes.add(
+                    *line,
+                    format!("include: {path}"),
+                    Outcome::NotTranslated,
+                    "no file with this name in the folder",
+                );
+            }
+        }
+        self.entries.extend(notes.finish());
+        files.remove(file);
+        Ok(files.into_iter().collect())
     }
 
     fn one(&mut self, file: &str, key: &str, node: Node) -> Result<(), ConvertError> {
@@ -305,17 +387,17 @@ impl Work {
 
     /// The source files the libraries name, and the `include` lines for `spark-pipeline.yml`.
     fn sources(
-        &self,
+        &mut self,
         folder: &str,
         libraries: &[Library],
         notes: &mut Notes<'_>,
     ) -> Result<Vec<Source>, ConvertError> {
         let mut out: Vec<Source> = Vec::new();
-        let files = if libraries.is_empty() {
-            Vec::new()
-        } else {
-            self.walk()?
-        };
+        if libraries.is_empty() {
+            return Ok(out);
+        }
+        let all = self.walk()?;
+        let mut seen = BTreeSet::new();
         for Library { line, path } in libraries {
             let inside = match path.strip_prefix(BUNDLE_ROOT) {
                 Some(rest) => normal("", rest),
@@ -333,7 +415,12 @@ impl Work {
                     })
             };
             let mut found = false;
-            for file in files.iter().filter(named) {
+            let mut others = all
+                .files
+                .iter()
+                .filter(named)
+                .filter(|f| !matches!(extension(f), "py" | "sql" | "ipynb"));
+            for file in all.files.iter().filter(named) {
                 match extension(file) {
                     "py" | "sql" => {
                         found = true;
@@ -341,7 +428,7 @@ impl Work {
                             Some(folder) if !folder.contains(['*', '?']) => pattern.clone(),
                             _ => file.clone(),
                         };
-                        if !out.iter().any(|s| s.file == *file) {
+                        if seen.insert(file) {
                             out.push(Source {
                                 file: file.clone(),
                                 include,
@@ -354,6 +441,22 @@ impl Work {
                     }
                     _ => {}
                 }
+            }
+            for link in all.links.iter().filter(named) {
+                found = true;
+                notes.add(
+                    *line,
+                    link,
+                    Outcome::NotTranslated,
+                    "a link is not followed: put the file or folder itself there",
+                );
+            }
+            if let (true, Some(first)) = (found, others.next()) {
+                let note = format!(
+                    "only .py and .sql files are copied, not `{first}` and {} more: copy what the source files need",
+                    others.count()
+                );
+                notes.add(*line, path, Outcome::Different, note);
             }
             if !found {
                 notes.add(*line, path, Outcome::NotTranslated, "no .py or .sql file with this name: export it from Databricks and convert again");
@@ -369,6 +472,15 @@ impl Work {
         while self.keys.contains(&key) {
             key = format!("{base}_{n}");
             n += 1;
+        }
+        if key != base {
+            self.entries.push(Entry {
+                file: format!("pipelines/{key}/spark-pipeline.yml"),
+                line: 1,
+                construct: base,
+                outcome: Outcome::Different,
+                note: format!("another pipeline has this name: this one is `{key}`"),
+            });
         }
         let dir = format!("pipelines/{key}");
         let mut checks: Vec<Check> = Vec::new();
@@ -496,8 +608,9 @@ impl Work {
 
     fn finish(mut self, name: String) -> Project {
         let mut text = format!(
-            "format: 1\nproject: {name}\n\n# Where `krishiv plan` and `krishiv deploy` go. Set your platform's address and workspace.\n\
-             targets:\n  staging: {{ platform: https://krishiv.example.com, workspace: staging, default: true }}\n\nresources:\n"
+            "format: 1\nproject: {}\n\n# Where `krishiv plan` and `krishiv deploy` go. Set your platform's address and workspace.\n\
+             targets:\n  staging: {{ platform: https://krishiv.example.com, workspace: staging, default: true }}\n\nresources:\n",
+            quoted(&name)
         );
         for key in &self.keys {
             let _ = writeln!(
@@ -511,10 +624,8 @@ impl Work {
         };
         self.files
             .insert("migration-report.md".into(), report.to_markdown());
-        self.files.insert(
-            "migration-report.json".into(),
-            format!("{:#}\n", report.to_json()),
-        );
+        self.files
+            .insert(REPORT_JSON.into(), format!("{:#}\n", report.to_json()));
         Project {
             name,
             files: self.files,
@@ -533,11 +644,17 @@ impl Work {
     }
 
     /// Every file below the root, sorted, with `/` between folders. Links and hidden files are left out, so nothing
-    /// outside the root is read.
-    fn walk(&self) -> Result<Vec<String>, ConvertError> {
-        let mut out = Vec::new();
+    /// outside the root is read; so is a project this converter wrote.
+    fn walk(&mut self) -> Result<Rc<Found>, ConvertError> {
+        if let Some(found) = &self.found {
+            return Ok(Rc::clone(found));
+        }
+        let (mut files, mut links) = (Vec::new(), Vec::new());
         let mut folders = vec![(self.root.clone(), String::new())];
         while let Some((folder, prefix)) = folders.pop() {
+            if !prefix.is_empty() && folder.join(REPORT_JSON).is_file() {
+                continue;
+            }
             for entry in std::fs::read_dir(&folder).map_err(io(&folder))? {
                 let entry = entry.map_err(io(&folder))?;
                 let kind = entry.file_type().map_err(io(&folder))?;
@@ -551,12 +668,17 @@ impl Work {
                 if kind.is_dir() {
                     folders.push((entry.path(), format!("{prefix}{name}/")));
                 } else if kind.is_file() {
-                    out.push(format!("{prefix}{name}"));
+                    files.push(format!("{prefix}{name}"));
+                } else if kind.is_symlink() {
+                    links.push(format!("{prefix}{name}"));
                 }
             }
         }
-        out.sort();
-        Ok(out)
+        files.sort();
+        links.sort();
+        let found = Rc::new(Found { files, links });
+        self.found = Some(Rc::clone(&found));
+        Ok(found)
     }
 }
 
@@ -571,14 +693,27 @@ fn io(path: &Path) -> impl FnOnce(std::io::Error) -> ConvertError + use<> {
 }
 
 fn quoted(text: &str) -> String {
-    serde_json::Value::from(text).to_string()
+    // JSON leaves these as they are; YAML may read them as line breaks.
+    serde_json::Value::from(text)
+        .to_string()
+        .replace('\u{85}', "\\u0085")
+        .replace('\u{2028}', "\\u2028")
+        .replace('\u{2029}', "\\u2029")
 }
 
 fn extension(file: &str) -> &str {
     file.rsplit_once('.').map_or("", |(_, end)| end)
 }
 
-/// `text` as a name in a project: lower-case letters, digits, `-` and `_`, a letter first, at most 63 characters.
+fn is_name(text: &str) -> bool {
+    text.starts_with(|c: char| c.is_ascii_lowercase())
+        && text.len() <= 63
+        && text
+            .chars()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || matches!(c, '-' | '_'))
+}
+
+/// `text` as a name in a project: lower-case letters, digits, `-` and `_`, a letter first, at most 56 characters.
 fn identifier(text: &str) -> String {
     let mut out: String = text
         .to_lowercase()
@@ -654,7 +789,7 @@ fn name_matches(pattern: &str, name: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{identifier, matches, normal};
+    use super::{identifier, is_name, matches, normal, quoted};
 
     #[test]
     fn patterns() {
@@ -689,5 +824,10 @@ mod tests {
         assert_eq!(identifier("My Pipeline.v2"), "my_pipeline_v2");
         assert_eq!(identifier("2024"), "p2024");
         assert_eq!(identifier(""), "p");
+        assert!(is_name(&"a".repeat(63)));
+        for bad in ["", "1a", "A", "a.b", &"a".repeat(64)] {
+            assert!(!is_name(bad), "{bad}");
+        }
+        assert_eq!(quoted("a\u{2028}\"\u{85}"), r#""a\u2028\"\u0085""#);
     }
 }
