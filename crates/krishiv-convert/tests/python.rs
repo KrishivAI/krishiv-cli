@@ -393,7 +393,7 @@ fn a_name_the_file_does_not_explain_is_not_taken_for_a_batch() {
         ("e = None\nimport json; e = load()", "e"),
         ("e = None\nwith load() as e: pass", "e"),
         ("e = None\nprint(e := load())", "e"),
-        ("e = spark.readStream.table('e')", "[e for e in x][0]"),
+        ("e = spark.readStream.table('e')", "[e for e in [1]][0]"),
         ("from helpers import e", "(lambda a=e: a)()"),
         (
             "from helpers import load as format\nformat = load()",
@@ -434,6 +434,64 @@ fn a_name_the_file_does_not_explain_is_not_taken_for_a_batch() {
             "e = []\n[e.append(s) for s in [spark.readStream.table('e')]]",
             "e[0]",
         ),
+        ("", "spark.sql('SELECT * FROM STREAM ' + name)"),
+        ("", "spark.sql('SELECT * FROM stream')"),
+        // It may also be the start of a longer name, a table called as a clause, or no SQL at all.
+        ("", "spark.sql(f'SELECT * FROM stream{n}')"),
+        ("", "spark.sql('SELECT * FROM stream%s' % n)"),
+        ("", "spark.sql('SELECT * FROM STREAM window')"),
+        ("", "spark.sql('SELECT * FROM (SELECT * FROM STREAM sort)')"),
+        ("", "spark.sql('SELECT * FROM stream VERSION AS OF 3')"),
+        ("", "spark.sql(\"SELECT 'a FROM STREAM b\")"),
+        // Two texts that Python joins.
+        ("", "spark.sql('SELECT * FROM ' 'STREAM(events)')"),
+        ("", "spark.sql('SELECT * FROM ' 'STREAM events')"),
+        ("", "spark.sql('SELECT * FROM ' + 'STREAM ' + name)"),
+        ("", "spark.table('a').comment('Rows from stream sources')"),
+        (
+            "@add_method(DataFrame)\ndef load(df):\n    return spark.readStream.table('e')",
+            "spark.table('x').load()",
+        ),
+        (
+            "class Source:\n    def load(self):\n        return spark.readStream.table('e')",
+            "spark.table('x').join(source_of(1).load())",
+        ),
+        (
+            "def f(df):\n    return spark.readStream.table('e')\nDataFrame.load, DataFrame.save = f, f",
+            "spark.table('x').load()",
+        ),
+        (
+            "def f(df):\n    return spark.readStream.table('e')\nDataFrame.load: Callable = f",
+            "spark.table('x').load()",
+        ),
+        (
+            "def f(df):\n    return spark.readStream.table('e')\nvars(DataFrame).update(load=f)",
+            "spark.table('x').load()",
+        ),
+        (
+            "def f(df):\n    return spark.readStream.table('e')\nsetattr(DataFrame, 'load', f)",
+            "spark.table('x').load()",
+        ),
+        (
+            "def load(df):\n    return spark.readStream.table('e')\nDataFrame.load = load",
+            "spark.table('x').load()",
+        ),
+        (
+            "def load(df):\n    return spark.readStream.table('e')\nsetattr(DataFrame, 'load', load)",
+            "spark.table('x').load()",
+        ),
+        (
+            "def f(df):\n    return spark.readStream.table('e')\nfor n in ['load']:\n    setattr(DataFrame, n, f)",
+            "spark.table('x').load()",
+        ),
+        (
+            "def f(df):\n    return spark.readStream.table('e')\nsetattr(DataFrame, f'lo{1}', f)",
+            "spark.table('x').load()",
+        ),
+        (
+            "def f(df):\n    return spark.readStream.table('e')\nput = setattr\nput(DataFrame, 'load', f)",
+            "spark.table('x').load()",
+        ),
     ] {
         let python = joined(before, expression);
         assert!(text(&python).contains("\n@dlt.table\n"), "{python}");
@@ -453,6 +511,41 @@ fn a_name_the_file_does_not_explain_is_not_taken_for_a_batch() {
         let python = format!(
             "import dlt\nfrom helpers import load, other\ne = spark.readStream.table('e')\n@dlt.table\ndef a():\n    {body}\n"
         );
+        assert_eq!(
+            with(Outcome::NotRecognised, &python),
+            ["dlt.table"],
+            "{python}"
+        );
+    }
+    // A function's parameters and variables hide the functions of the file, also from a function within it, and
+    // `a.b = ...` makes no variable of `a`.
+    let batch = "def e():\n    return spark.read.table('a')\n";
+    let stream = "def e():\n    return spark.readStream.table('a')\n";
+    let within = |head: &str, first: &str, value: &str| {
+        format!(
+            "def make({head}):\n    {first}\n    @dlt.table\n    def a():\n        return spark.read.table('r').join({value})\n"
+        )
+    };
+    for (before, after) in [
+        (batch, within("e", "pass", "e()")),
+        (batch, within("x", "e = x", "e()")),
+        (batch, within("x", "[e] = x", "e()")),
+        (batch, within("x", "with x as (b, e): pass", "e()")),
+        (
+            stream,
+            "@dlt.table\ndef a():\n    return spark.read.table('r').join([e for e in [1]], e())\n"
+                .to_owned(),
+        ),
+        (
+            "from helpers import e\n",
+            "@dlt.table\ndef a():\n    e.b = 1\n    return e\n".to_owned(),
+        ),
+        (
+            "from helpers import e\n",
+            "@dlt.table\ndef a():\n    f = lambda c=1, e=2: 1\n    return e\n".to_owned(),
+        ),
+    ] {
+        let python = format!("import dlt\n{before}{after}");
         assert_eq!(
             with(Outcome::NotRecognised, &python),
             ["dlt.table"],
@@ -527,6 +620,51 @@ fn a_name_the_file_explains_is_followed() {
             "load()",
             "materialized_view",
         ),
+        (
+            "def select():\n    return spark.readStream.table('e')",
+            "spark.table('x').select('id')",
+            "materialized_view",
+        ),
+        (
+            "def load(e):\n    return spark.read.table('a')\ndef other(load):\n    return load",
+            "load(1)",
+            "materialized_view",
+        ),
+        (
+            "",
+            "spark.sql('SELECT * FROM regions, stream.events')",
+            "materialized_view",
+        ),
+        (
+            "",
+            "spark.sql('SELECT * FROM stream WHERE id > 1')",
+            "materialized_view",
+        ),
+        (
+            "",
+            "spark.sql('SELECT * FROM (SELECT * FROM stream) JOIN stream USING (id)')",
+            "materialized_view",
+        ),
+        (
+            "class Source:\n    def load(self):\n        return spark.read.table('e')",
+            "spark.table('x').load()",
+            "materialized_view",
+        ),
+        // The attribute that is set has another name.
+        (
+            "setattr(Config, 'mode', 'x')",
+            "spark.table('x').limit(1)",
+            "materialized_view",
+        ),
+        ("", "spark.sql('SELECT * FROM STREAM events')", "table"),
+        (
+            "",
+            "spark.sql(\"SELECT * FROM STREAM events -- /* don't\")",
+            "table",
+        ),
+        ("", "spark.sql('SELECT * FROM STREAM left.events')", "table"),
+        ("", "spark.sql('SELECT * FROM STREAM `where`')", "table"),
+        ("", "spark.sql(f'SELECT * FROM STREAM {name}')", "table"),
     ] {
         let python = joined(before, expression);
         assert!(
@@ -535,9 +673,85 @@ fn a_name_the_file_explains_is_followed() {
             text(&python)
         );
     }
+    // The default value is the file's function, and the parameter calls it.
+    let python = "import dlt\ndef e():\n    return spark.readStream.table('a')\n@dlt.table\ndef a(e=e):\n    return spark.read.table('r').join(e())\n";
+    assert!(text(python).contains("\n@dp.table\n"), "{python}");
+    // `match d:` reads `d`, and `case d:` sets it.
+    for (lines, streaming) in [
+        ("match d:\n        case 1: pass", true),
+        ("match x:\n        case A(d): pass", false),
+        ("match x:\n        case d: pass", false),
+        ("match = 1", true),
+    ] {
+        let python = format!(
+            "import dlt\nfrom pyspark.sql.functions import *\nd = spark.readStream.table('s')\n@dlt.table\ndef a(x):\n    {lines}\n    return spark.table('t').join(d)\n"
+        );
+        assert_eq!(
+            text(&python).contains("\n@dp.table\n"),
+            streaming,
+            "{python}"
+        );
+        assert!(
+            !text(&python).contains("\n@dp.materialized_view\n"),
+            "{python}"
+        );
+    }
+    // What a docstring says is no read.
+    for doc in [
+        "\"\"\"Ingest from stream events.\"\"\"",
+        "'SELECT * FROM STREAM events'",
+        "\"\"\"\n    Rows from stream sources, don't touch.\n    \"\"\"",
+    ] {
+        let python = format!(
+            "import dlt\n@dlt.table\ndef a():\n    {doc}\n    return spark.read.table('s')\n"
+        );
+        assert!(
+            text(&python).contains("\n@dp.materialized_view\n"),
+            "{python}"
+        );
+    }
     // The function's own variable hides the file's.
-    let python = "import dlt\nd = spark.readStream.table('s')\n@dlt.table\ndef a():\n    d = spark.read.table('b')\n    return d\n";
-    assert!(text(python).contains("\n@dp.materialized_view\n"));
+    for set in [
+        "d = spark.read.table('b')",
+        "[d] = x",
+        "d = c = x",
+        "c = d = x",
+        "d, c.b = x",
+        "c[0], d = x",
+        "(c, [*d]) = x",
+        "c = 1; d = x",
+        "if x: d = x",
+        "d: DataFrame = x",
+        "with x as (c, d): pass",
+        "with x as [c, d]: pass",
+        "c = 1; d += x",
+        "if x: d += x",
+    ] {
+        let python = format!(
+            "import dlt\nd = spark.readStream.table('s')\n@dlt.table\ndef a(x, c):\n    {set}\n    return spark.table('t').join(d)\n"
+        );
+        assert!(
+            text(&python).contains("\n@dp.materialized_view\n"),
+            "{python}"
+        );
+    }
+    // These set no variable `d`.
+    for set in [
+        "d.b = x",
+        "d[0] = x",
+        "c[d] = x",
+        "c = d == x",
+        "f(d=x)",
+        "class A: d = 1",
+    ] {
+        let python = format!(
+            "import dlt\nd = spark.readStream.table('s')\n@dlt.table\ndef a(x, c):\n    {set}\n    return spark.table('t').join(d)\n"
+        );
+        assert!(
+            !text(&python).contains("\n@dp.materialized_view\n"),
+            "{python}"
+        );
+    }
 }
 
 #[test]

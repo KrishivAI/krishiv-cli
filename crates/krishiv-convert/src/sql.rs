@@ -111,9 +111,106 @@ fn is_mask(source: &str, tokens: &[Token], at: usize) -> bool {
             .is_some_and(|t| !matches!(t.kind, Kind::Symbol(b'(' | b',' | b'<')))
 }
 
-/// Whether the query reads a stream: `STREAM(t)` or `STREAM t` where a table stands, also after a comma.
-pub(crate) fn reads_stream(sql: &str) -> bool {
-    tokens(sql).is_ok_and(|tokens| live_prefixes(sql, &tokens).stream)
+/// Whether the query reads a stream: `STREAM(t)` or `STREAM t` where a table stands, also after a comma. `None`
+/// when that cannot be told: the text ends with `STREAM` (a table of that name, or a name that is added later), it goes
+/// on in the same word (`stream{n}`), it is no complete SQL, it starts with `STREAM`, or it is prose.
+pub(crate) fn reads_stream(sql: &str) -> Option<bool> {
+    let Ok(tokens) = tokens(sql) else {
+        // An open quote or comment. Only the words are left to look at.
+        let words: Vec<_> = sql.split_whitespace().collect();
+        let may = words.windows(2).any(|pair| {
+            let [before, after] = pair else { return false };
+            let before = before.to_ascii_lowercase();
+            after.to_ascii_lowercase().starts_with("stream")
+                && (before.ends_with("from") || before.ends_with("join") || before.ends_with(','))
+        });
+        return if may { None } else { Some(false) };
+    };
+    // The rest of a text that starts before this one: `"SELECT * FROM " "STREAM(t)"`. The bare word is no SQL.
+    if sql.len() > "STREAM".len() && tokens.first().is_some_and(|t| word(sql, t, "STREAM")) {
+        return None;
+    }
+    let live = live_prefixes(sql, &tokens);
+    if live.stream {
+        // `Rows from stream sources` is a comment.
+        let query = tokens.first().is_some_and(|t| {
+            t.kind == Kind::Symbol(b'(') || QUERY_STARTS.iter().any(|w| word(sql, t, w))
+        });
+        query.then_some(true)
+    } else if live.cut {
+        None
+    } else {
+        Some(false)
+    }
+}
+
+/// The words that a query, a part of one or a statement with one starts with.
+const QUERY_STARTS: [&str; 9] = [
+    "CREATE", "EXPLAIN", "FROM", "INSERT", "JOIN", "MERGE", "SELECT", "TABLE", "WITH",
+];
+
+/// Whether the word `STREAM` before the token at `at` is the name of a table: `stream.events`, or `FROM stream WHERE`.
+/// `None` when it may be either.
+fn names_table(source: &str, tokens: &[Token], at: usize) -> Option<bool> {
+    const CLAUSES: [&str; 32] = [
+        "ANTI",
+        "AS",
+        "CLUSTER",
+        "CROSS",
+        "DISTRIBUTE",
+        "EXCEPT",
+        "FULL",
+        "GROUP",
+        "HAVING",
+        "INNER",
+        "INTERSECT",
+        "JOIN",
+        "LATERAL",
+        "LEFT",
+        "LIMIT",
+        "MINUS",
+        "NATURAL",
+        "OFFSET",
+        "ON",
+        "ORDER",
+        "PIVOT",
+        "QUALIFY",
+        "RIGHT",
+        "SELECT",
+        "SEMI",
+        "SORT",
+        "TABLESAMPLE",
+        "UNION",
+        "UNPIVOT",
+        "USING",
+        "WHERE",
+        "WINDOW",
+    ];
+    let next = tokens.get(at)?;
+    let joined = at
+        .checked_sub(1)
+        .and_then(|i| tokens.get(i))
+        .is_some_and(|t| t.range.end == next.range.start);
+    match next.kind {
+        Kind::Symbol(b'.' | b',' | b')' | b';' | b'|') => Some(true),
+        // `stream{n}` or `stream%s` is a longer name.
+        Kind::Symbol(symbol) if joined && symbol != b'(' => None,
+        Kind::Symbol(_) | Kind::Quoted | Kind::Text => Some(false),
+        // `STREAM left.events` reads a table of the schema `left`.
+        Kind::Word => {
+            let after = tokens.get(at + 1);
+            let clause = CLAUSES.iter().any(|w| word(source, next, w));
+            let version = word(source, next, "VERSION") || word(source, next, "TIMESTAMP");
+            match after.map(|t| &t.kind) {
+                Some(Kind::Symbol(b'.')) => Some(false),
+                // A clause does not end here: `STREAM window` may read a table of that name.
+                None | Some(Kind::Symbol(b',' | b')' | b';' | b'|')) if clause => None,
+                // `stream VERSION AS OF 3`, or a table `version` with an alias.
+                Some(Kind::Word) if version && after.is_some_and(|t| word(source, t, "AS")) => None,
+                _ => Some(clause),
+            }
+        }
+    }
 }
 
 fn word(source: &str, token: &Token, expected: &str) -> bool {
@@ -132,6 +229,8 @@ struct Live {
     unsure: Vec<usize>,
     /// Whether a table is read with `STREAM`.
     stream: bool,
+    /// Whether `STREAM` stands where a table does and may be its name or the keyword.
+    cut: bool,
 }
 
 /// One level of brackets, while looking for table names.
@@ -240,7 +339,12 @@ fn live_prefixes(source: &str, tokens: &[Token]) -> Live {
                 }
             }
             Kind::Word if TABLE_NEXT.iter().any(|w| word(source, token, w)) => {
-                live.stream |= here && level.tables && word(source, token, "STREAM");
+                if here && level.tables && word(source, token, "STREAM") {
+                    match names_table(source, tokens, i + 1) {
+                        Some(table) => live.stream |= !table,
+                        None => live.cut = true,
+                    }
+                }
                 table = true;
                 level.tables |= word(source, token, "JOIN");
             }

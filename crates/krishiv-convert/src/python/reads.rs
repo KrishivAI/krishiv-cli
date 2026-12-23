@@ -153,6 +153,12 @@ pub(super) struct Names {
     /// Names that may have a value that no other field shows: classes, `async` functions, and variables that a
     /// function sets or that are set in the middle of a line.
     rebound: BTreeSet<String>,
+    /// Names that are set on an object, which may be a method of a table afterwards: `DataFrame.a = ...`.
+    attached: BTreeSet<String>,
+    /// Functions of a class and decorated functions, which may be methods of an object: `a.b()` may call them.
+    methods: BTreeSet<String>,
+    /// Whether `setattr` with a computed name, `vars(...)` or `__dict__` may do the same to any name.
+    patched: bool,
     /// Imported names, and whether they come from one of [`MODULES`].
     imported: BTreeMap<String, bool>,
     /// Whether a name that is not found comes from one of [`MODULES`], imported with `*`.
@@ -190,15 +196,42 @@ impl File<'_> {
         let mut unknown_star = self.source.contains("%run");
         let mut known_star = false;
         let mut inside = 0;
+        let mut in_class = 0;
+        for i in 0..self.tokens.len() {
+            match self.word(i) {
+                "setattr" => match self.set_name(i) {
+                    Some(name) => {
+                        names.attached.insert(name.to_owned());
+                    }
+                    None => names.patched = true,
+                },
+                "__dict__" => names.patched = true,
+                "vars" if self.symbol(i + 1, b'(') => names.patched = true,
+                _ => {}
+            }
+        }
         for (at, line) in self.lines.iter().enumerate() {
             let start = line.tokens.start;
             let first = self.word(start);
+            if let Some(&last) = self.equals(&line.tokens).last() {
+                // Also `a.b, c.d = ...` and `a.b: T = ...`.
+                let set = (start..last).filter(|&i| {
+                    self.after_dot(i) && ![b'.', b'(', b'['].iter().any(|&s| self.symbol(i + 1, s))
+                });
+                names.attached.extend(set.map(|i| self.word(i).to_owned()));
+            }
+            if first == "class" {
+                in_class = in_class.max(self.body(at).end);
+            }
             if first == "def" {
                 let name = self.word(start + 1).to_owned();
                 let above = self.lines.iter().take(at).rev();
                 let decorators = above.take_while(|l| self.symbol(l.tokens.start, b'@'));
                 let list = names.decorators.entry(name.clone()).or_default();
                 list.extend(decorators.map(|l| l.tokens.clone()));
+                if start < in_class || !list.is_empty() {
+                    names.methods.insert(name.clone());
+                }
                 names.bodies.entry(name).or_default().push(self.body(at));
             }
             if matches!(first, "class" | "async") {
@@ -254,11 +287,9 @@ impl File<'_> {
         names.map(|i| self.word(i).to_owned())
     }
 
-    /// Names that a line may set and [`File::targets`] does not see: `if a: b = ...`, `a = b = ...`, `a = 1; b = ...`,
-    /// `a.b, c = ...`, `[a, b] = ...`, `with a as b` and `(a := ...)`. It may name too many.
-    fn also_set(&self, line: &Range<usize>) -> Vec<String> {
+    /// The `=` of a line that are in no brackets.
+    fn equals(&self, line: &Range<usize>) -> Vec<usize> {
         let mut equals = Vec::new();
-        let mut set = Vec::new();
         let mut i = line.start;
         while i < line.end {
             if self.symbol(i, b'=') {
@@ -269,6 +300,52 @@ impl File<'_> {
                 _ => i + 1,
             };
         }
+        equals
+    }
+
+    /// The name that the `setattr` at `at` sets, when it is a plain text.
+    fn set_name(&self, at: usize) -> Option<&str> {
+        if !self.symbol(at + 1, b'(') {
+            return None;
+        }
+        let arguments = self.arguments(at + 1);
+        let name = &arguments.get(1)?.tokens;
+        let token = self.tokens.get(name.start)?;
+        let Kind::Text { body, .. } = &token.kind else {
+            return None;
+        };
+        let plain = self
+            .source
+            .get(token.range.clone())
+            .is_some_and(|t| t.starts_with(['"', '\'']));
+        (name.len() == 1 && plain).then(|| self.source.get(body.clone()))?
+    }
+
+    /// Whether the word at `from` starts a statement as a keyword. `match` and `case` may also be variables.
+    fn is_head(&self, from: usize) -> bool {
+        let first = self.word(from);
+        let variable = || {
+            self.updates(from + 1)
+                || [b'=', b'.', b',', b':']
+                    .iter()
+                    .any(|&s| self.symbol(from + 1, s))
+        };
+        KEYWORDS.contains(&first) || (matches!(first, "match" | "case") && !variable())
+    }
+
+    /// Whether the token is a `+=` or the like, but no comparison.
+    fn updates(&self, at: usize) -> bool {
+        self.tokens
+            .get(at)
+            .is_some_and(|t| t.kind == Kind::Compound)
+            && !matches!(self.word(at), "==" | "!=" | "<=" | ">=" | "->" | ":=")
+    }
+
+    /// Names that a line may set and [`File::targets`] does not see: `if a: b = ...`, `a = b = ...`, `a = 1; b = ...`,
+    /// `a.b, c = ...`, `[a, b] = ...`, `with a as b` and `(a := ...)`. It may name too many.
+    fn also_set(&self, line: &Range<usize>) -> Vec<String> {
+        let equals = self.equals(line);
+        let mut set = Vec::new();
         for i in line.clone() {
             if self.word(i) == "as" {
                 set.extend(self.words(&(i + 1..line.end)));
@@ -298,7 +375,7 @@ impl File<'_> {
     fn targets(&self, line: &Range<usize>) -> (Vec<&str>, Range<usize>) {
         let first = self.word(line.start);
         let looped = first == "for";
-        if !looped && KEYWORDS.contains(&first) {
+        if !looped && self.is_head(line.start) {
             return (Vec::new(), 0..0);
         }
         let mut names = Vec::new();
@@ -318,16 +395,77 @@ impl File<'_> {
                     return (names, i + 1..line.end);
                 }
                 // `a += ...` and the like, but no comparison.
-                Some(Kind::Compound)
-                    if !looped
-                        && !matches!(self.word(i), "==" | "!=" | "<=" | ">=" | "->" | ":=") =>
-                {
+                Some(Kind::Compound) if !looped && self.updates(i) => {
                     return (names, i + 1..line.end);
                 }
                 _ => break,
             }
         }
         (Vec::new(), 0..0)
+    }
+
+    /// Whether an assignment in the line makes `name` a variable, whatever else it sets: `[a, b] = ...`, `a = b = ...`,
+    /// `a, b.c = ...`, `if x: a = ...` or `a = 1; b = ...`. In `a.b = ...` and `a[b] = ...` neither is one.
+    fn assigns(&self, line: &Range<usize>, name: &str) -> bool {
+        let mut from = line.start;
+        // In the head of an `if`, a `for` or the like, up to its `:`.
+        let mut head = self.is_head(from);
+        // After the `:` of a type, or from a `lambda` on, no more variables follow.
+        let mut past = false;
+        let mut i = line.start;
+        while i < line.end {
+            match self.tokens.get(i).map(|t| &t.kind) {
+                Some(Kind::Symbol(b'(' | b'[' | b'{')) => {
+                    i = self.after_bracket(i).max(i + 1);
+                    continue;
+                }
+                Some(Kind::Name) if self.word(i) == "lambda" => past = true,
+                Some(Kind::Symbol(b';')) => {
+                    from = i + 1;
+                    head = self.is_head(from);
+                    past = false;
+                }
+                Some(Kind::Symbol(b':')) if head => {
+                    from = i + 1;
+                    head = self.is_head(from);
+                }
+                Some(Kind::Symbol(b':' | b'=')) if !past => {
+                    if self.is_target(&(from..i), name) {
+                        return true;
+                    }
+                    past = self.symbol(i, b':');
+                    from = i + 1;
+                }
+                Some(Kind::Compound)
+                    if !past && self.updates(i) && self.is_target(&(from..i), name) =>
+                {
+                    return true;
+                }
+                _ => {}
+            }
+            i += 1;
+        }
+        false
+    }
+
+    /// Whether `name` is one of the variables of this side of a `=`.
+    fn is_target(&self, side: &Range<usize>, name: &str) -> bool {
+        let mut i = side.start;
+        while i < side.end {
+            let open = self.symbol(i, b'[') || self.symbol(i, b'(');
+            let follows = i > side.start
+                && (self.is_name(i - 1) || self.symbol(i - 1, b']') || self.symbol(i - 1, b')'));
+            if open && follows {
+                i = self.after_bracket(i).max(i + 1);
+                continue;
+            }
+            let part = [b'.', b'[', b'('].iter().any(|&s| self.symbol(i + 1, s));
+            if self.word(i) == name && !self.after_dot(i) && !part {
+                return true;
+            }
+            i += 1;
+        }
+        false
     }
 
     /// Where `name` is a parameter or variable of the function with this body.
@@ -351,6 +489,15 @@ impl File<'_> {
             if !own && start >= inside && matches!(first, "def" | "class" | "async") {
                 inside = self.body(at).end;
             }
+            // `case a:` and `case B(a):` set `a`, but a name there may also be a part of the condition.
+            if first == "case"
+                && self.is_head(start)
+                && line.tokens.clone().any(|i| self.word(i) == name)
+            {
+                found = found.max(Local::Part);
+            }
+            // `class A: b = 1` sets no variable of this function.
+            let other = first == "class" || (first == "async" && self.word(start + 1) == "def");
             let set = if first == "def" {
                 self.arguments(start + 2).iter().any(|a| {
                     (a.tokens.start..a.tokens.end)
@@ -359,8 +506,12 @@ impl File<'_> {
                 })
             } else {
                 self.targets(&line.tokens).0.contains(&name)
+                    || (!other && self.assigns(&line.tokens, name))
                     || line.tokens.clone().any(|i| {
-                        (self.word(i) == "as" && self.word(i + 1) == name)
+                        (self.word(i) == "as"
+                            && (self.word(i + 1) == name
+                                || ((self.symbol(i + 1, b'(') || self.symbol(i + 1, b'['))
+                                    && self.is_target(&(i + 1..self.after_bracket(i + 1)), name))))
                             || (self.word(i) == name
                                 && !self.after_dot(i)
                                 && self.word(i + 1) == ":=")
@@ -406,10 +557,14 @@ impl File<'_> {
                 (Some(Api::Read { stream: true }), _) => Reads::Stream,
                 (Some(Api::Read { stream: false }), _) => Reads::Batch,
                 (Some(_), _) => Reads::Nothing,
-                (_, Some(Kind::Text { body, .. }))
-                    if sql::reads_stream(self.source.get(body.clone()).unwrap_or_default()) =>
-                {
-                    Reads::Stream
+                // A text on a line of its own describes the function.
+                (_, Some(Kind::Text { .. })) if self.alone(i) => Reads::Nothing,
+                (_, Some(Kind::Text { body, .. })) => {
+                    match sql::reads_stream(self.source.get(body.clone()).unwrap_or_default()) {
+                        Some(true) => Reads::Stream,
+                        Some(false) => Reads::Nothing,
+                        None => Reads::Unsure,
+                    }
                 }
                 (_, Some(Kind::Name)) => match self.word(i) {
                     "readStream" | "read_stream" => Reads::Stream,
@@ -432,6 +587,14 @@ impl File<'_> {
         found
     }
 
+    /// Whether the token is a line of its own.
+    fn alone(&self, at: usize) -> bool {
+        let line = self.lines.partition_point(|l| l.tokens.end <= at);
+        self.lines
+            .get(line)
+            .is_some_and(|l| l.tokens == (at..at + 1))
+    }
+
     /// What the name at `at` reads, in code with this body.
     fn name_reads(
         &self,
@@ -451,12 +614,36 @@ impl File<'_> {
         {
             return Reads::Nothing;
         }
-        let local = if method || names.bodies.contains_key(name) {
+        if method {
+            // A method of the object before the dot, whose own name is looked up. A function of the file with this
+            // name is another one, unless it is in a class or the file may set it on an object.
+            return if names.patched || names.attached.contains(name) {
+                Reads::Unsure
+            } else if names.methods.contains(name) {
+                match self.file_reads(at, body, names, uses, seen) {
+                    Reads::Stream => Reads::Unsure,
+                    found => found,
+                }
+            } else {
+                Reads::Nothing
+            };
+        }
+        // The type and the value of a parameter, as in `def a(b=b):`, are looked up outside the function.
+        let head = body.start.checked_sub(2);
+        let signature = head.is_some_and(|i| self.word(i) == "def")
+            && at < self.after_bracket(body.start)
+            && !self
+                .arguments(body.start)
+                .iter()
+                .any(|a| a.tokens.clone().find(|&i| self.is_name(i)) == Some(at));
+        let local = if signature {
             Local::No
         } else {
             self.local(body, name)
         };
-        let outside = names.values.contains_key(name) || names.imported.get(name) == Some(&false);
+        let outside = names.values.contains_key(name)
+            || names.bodies.contains_key(name)
+            || names.imported.get(name) == Some(&false);
         match local {
             Local::No => self.file_reads(at, body, names, uses, seen),
             // Elsewhere in the body the name stands for the file's variable.
@@ -479,27 +666,23 @@ impl File<'_> {
         seen: &mut Vec<String>,
     ) -> Reads {
         let name = self.word(at);
-        let method = self.after_dot(at);
         let rebound = names.rebound.contains(name);
         let value = names.values.get(name);
         let import = names.imported.get(name);
         let found = match names.bodies.get(name) {
             // One of two values: `except ImportError:` before the `def`, or `load = wrap(load)` after it.
-            Some(_) if !method && (rebound || value.is_some() || import.is_some()) => {
-                return Reads::Unsure;
-            }
-            Some(bodies) => bodies,
-            None if method => return Reads::Nothing,
+            Some(_) if rebound || value.is_some() || import.is_some() => return Reads::Unsure,
             None if PLAIN.contains(&name) && !rebound && value.is_none() && import.is_none() => {
                 return Reads::Nothing;
             }
             // A variable of a function around this one: its value comes from the caller.
-            None if self
+            _ if self
                 .around(body, names)
                 .any(|outer| self.local(outer, name) != Local::No) =>
             {
                 return Reads::Unsure;
             }
+            Some(bodies) => bodies,
             None if rebound => return Reads::Unsure,
             None => match (value, import) {
                 (Some(values), None) if !names.changed.contains(name) => values,
