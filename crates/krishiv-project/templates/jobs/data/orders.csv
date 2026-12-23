@@ -1,0 +1,7 @@
+order_id,customer,order_date,amount,status
+1,ada,2026-01-05,120.00,paid
+2,lin,2026-01-05,35.50,paid
+2,lin,2026-01-05,35.50,paid
+3,sam,2026-01-06,80.00,cancelled
+4,ada,2026-01-06,15.25,paid
+5,kim,2026-01-07,210.00,paid
