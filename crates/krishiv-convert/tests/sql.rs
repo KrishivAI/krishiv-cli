@@ -234,6 +234,9 @@ fn change_flow_clauses_without_an_equal_stay() {
             "STORED AS SCD TYPE 2"
         ]
     );
+    // Out of place, so Spark refuses it: it must not be dropped.
+    let sql = "CREATE FLOW f AS AUTO CDC INTO a FROM b ONCE KEYS (id) SEQUENCE BY ts";
+    assert_eq!(text(sql), sql);
     assert_eq!(
         text("CREATE STREAMING TABLE a FLOW AUTO CDC FROM b KEYS (id) SEQUENCE BY ts COLUMNS x, y"),
         "CREATE STREAMING TABLE a FLOW AUTO CDC FROM b KEYS (id) SEQUENCE BY ts COLUMNS (x, y)"
