@@ -398,6 +398,41 @@ fn a_name_the_file_does_not_explain_is_not_taken_for_a_batch() {
             "from helpers import load as format\nformat = load()",
             "format",
         ),
+        ("from helpers import filter", "filter()"),
+        ("if x: format = load()", "format"),
+        (
+            "from pyspark.sql.functions import *\nclass Cfg:\n    src = spark.readStream.table('e')",
+            "Cfg.src",
+        ),
+        (
+            "from pyspark.sql.functions import *\nclass Reader:\n    def __init__(self):\n        self.df = spark.readStream.table('e')\nr = Reader()",
+            "r.df",
+        ),
+        (
+            "from pyspark.sql.functions import *\nx.y, e = 1, spark.readStream.table('e')",
+            "e",
+        ),
+        ("from pyspark.sql.functions import *\n[e] = load()", "e"),
+        (
+            "from pyspark.sql.functions import *\nasync def load():\n    return spark.readStream.table('e')",
+            "load()",
+        ),
+        (
+            "try:\n    from helpers import load\nexcept ImportError:\n    def load():\n        return spark.read.table('a')",
+            "load()",
+        ),
+        (
+            "def load():\n    return spark.read.table('a')\nload = other.load",
+            "load()",
+        ),
+        (
+            "from helpers import wrap\n@wrap\ndef load():\n    return spark.read.table('a')",
+            "load()",
+        ),
+        (
+            "e = []\n[e.append(s) for s in [spark.readStream.table('e')]]",
+            "e[0]",
+        ),
     ] {
         let python = joined(before, expression);
         assert!(text(&python).contains("\n@dlt.table\n"), "{python}");
@@ -423,6 +458,13 @@ fn a_name_the_file_does_not_explain_is_not_taken_for_a_batch() {
             "{python}"
         );
     }
+    // A chain of names that is too long to follow.
+    let mut chain = "e0 = spark.read.table('a')".to_owned();
+    for i in 1..5000 {
+        chain.push_str(&format!("\ne{i} = e{}", i - 1));
+    }
+    let python = joined(&chain, "e4999");
+    assert_eq!(with(Outcome::NotRecognised, &python), ["dlt.table"]);
     let factory = "import dlt\ndef make(events):\n    @dlt.table\n    def a():\n        return spark.read.table('r').join(events)\n";
     assert_eq!(with(Outcome::NotRecognised, factory), ["dlt.table"]);
 }
@@ -469,6 +511,11 @@ fn a_name_the_file_explains_is_followed() {
             "materialized_view",
         ),
         ("format = spark.readStream.table('e')", "format", "table"),
+        (
+            "from functools import lru_cache\nfrom pyspark.sql.functions import *\n@lru_cache(maxsize=1)\ndef load():\n    return spark.read.table('a').where(col('b') > lit(1))",
+            "load()",
+            "materialized_view",
+        ),
     ] {
         let python = joined(before, expression);
         assert!(

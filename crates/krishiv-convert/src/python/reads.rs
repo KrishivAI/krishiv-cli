@@ -22,12 +22,13 @@ const KEYWORDS: [&str; 35] = [
 const SESSION: [&str; 4] = ["spark", "sc", "dbutils", "display"];
 
 /// Python's built-in names, unless the file gives one another value.
-const PLAIN: [&str; 39] = [
+const PLAIN: [&str; 47] = [
     "abs",
     "all",
     "any",
     "bool",
     "bytes",
+    "classmethod",
     "dict",
     "enumerate",
     "filter",
@@ -38,27 +39,34 @@ const PLAIN: [&str; 39] = [
     "hasattr",
     "int",
     "isinstance",
+    "iter",
     "len",
     "list",
     "map",
     "max",
     "min",
     "next",
+    "object",
     "open",
     "print",
+    "property",
     "range",
     "repr",
     "reversed",
     "round",
     "set",
     "sorted",
+    "staticmethod",
     "str",
     "sum",
+    "super",
     "tuple",
     "type",
     "zip",
     "Exception",
     "KeyError",
+    "NotImplementedError",
+    "RuntimeError",
     "ValueError",
     "__file__",
     "__name__",
@@ -122,16 +130,26 @@ const NO_TABLES: [&str; 27] = [
     "withWatermark",
 ];
 
+/// Methods that change a list, a set or a dictionary in place.
+const MUTATORS: [&str; 6] = ["add", "append", "extend", "insert", "setdefault", "update"];
+
+/// How many names are followed for one function. Past it the reader gives up.
+const MAX_NAMES: usize = 200;
+
 /// What the names of the file stand for.
 #[derive(Default)]
 pub(super) struct Names {
     /// The bodies of the functions. A name may be defined more than once.
     bodies: BTreeMap<String, Vec<Range<usize>>>,
+    /// The decorators of those functions, which may give the name another value.
+    decorators: BTreeMap<String, Vec<Range<usize>>>,
     /// The values given to variables outside functions.
     values: BTreeMap<String, Vec<Range<usize>>>,
-    /// Variables outside functions that may have another value than in `values`: changed in place, set by a function,
-    /// or set in the middle of a line.
+    /// Names that may be changed in place.
     changed: BTreeSet<String>,
+    /// Names that may have a value that no other field shows: classes, `async` functions, and variables that a
+    /// function sets or that are set in the middle of a line.
+    rebound: BTreeSet<String>,
     /// Imported names, and whether they come from one of [`MODULES`].
     imported: BTreeMap<String, bool>,
     /// Whether a name that is not found comes from one of [`MODULES`], imported with `*`.
@@ -174,7 +192,14 @@ impl File<'_> {
             let first = self.word(start);
             if first == "def" {
                 let name = self.word(start + 1).to_owned();
+                let above = self.lines.iter().take(at).rev();
+                let decorators = above.take_while(|l| self.symbol(l.tokens.start, b'@'));
+                let list = names.decorators.entry(name.clone()).or_default();
+                list.extend(decorators.map(|l| l.tokens.clone()));
                 names.bodies.entry(name).or_default().push(self.body(at));
+            }
+            if matches!(first, "class" | "async") {
+                names.rebound.extend(self.words(&(start + 1..start + 3)));
             }
             if matches!(first, "import" | "from") {
                 let words: Vec<_> = line.tokens.clone().map(|i| self.word(i)).collect();
@@ -188,8 +213,14 @@ impl File<'_> {
             {
                 names.changed.insert(first.to_owned());
             }
+            let mutated = line.tokens.clone().filter(|&i| {
+                self.is_name(i) && self.symbol(i + 1, b'.') && MUTATORS.contains(&self.word(i + 2))
+            });
+            names
+                .changed
+                .extend(mutated.map(|i| self.word(i).to_owned()));
             if matches!(first, "global" | "nonlocal") {
-                names.changed.extend(self.words(&line.tokens));
+                names.rebound.extend(self.words(&line.tokens));
             }
             if start < inside {
                 continue;
@@ -198,7 +229,7 @@ impl File<'_> {
                 inside = self.body(at).end;
                 continue;
             }
-            names.changed.extend(self.also_set(&line.tokens));
+            names.rebound.extend(self.also_set(&line.tokens));
             let (targets, value) = self.targets(&line.tokens);
             for target in targets {
                 let values = names.values.entry(target.to_owned()).or_default();
@@ -215,7 +246,7 @@ impl File<'_> {
     }
 
     /// Names that a line may set and [`File::targets`] does not see: `if a: b = ...`, `a = b = ...`, `a = 1; b = ...`,
-    /// `with a as b` and `(a := ...)`. It may name too many.
+    /// `a.b, c = ...`, `[a, b] = ...`, `with a as b` and `(a := ...)`. It may name too many.
     fn also_set(&self, line: &Range<usize>) -> Vec<String> {
         let mut equals = Vec::new();
         let mut set = Vec::new();
@@ -236,7 +267,14 @@ impl File<'_> {
                 set.push(self.word(i).to_owned());
             }
         }
-        let first = if KEYWORDS.contains(&self.word(line.start)) {
+        let several = |end| {
+            self.targets(line).0.is_empty()
+                && (self.symbol(line.start, b'[')
+                    || (line.start..end).any(|i| self.symbol(i, b',')))
+        };
+        let first = if KEYWORDS.contains(&self.word(line.start))
+            || equals.first().is_some_and(|&end| several(end))
+        {
             Some(line.start)
         } else {
             equals.first().copied()
@@ -285,11 +323,10 @@ impl File<'_> {
 
     /// Where `name` is a parameter or variable of the function with this body.
     fn local(&self, body: &Range<usize>, name: &str) -> Local {
-        let lines = self
-            .lines
-            .iter()
-            .enumerate()
-            .filter(|(_, l)| l.tokens.start < body.end && l.tokens.end > body.start);
+        // The lines are in the order of the file.
+        let before = self.lines.partition_point(|l| l.tokens.end <= body.start);
+        let lines = self.lines.iter().enumerate().skip(before);
+        let lines = lines.take_while(|(_, l)| l.tokens.start < body.end);
         let mut found = Local::No;
         // The end of a function within this one.
         let mut inside = 0;
@@ -434,10 +471,17 @@ impl File<'_> {
     ) -> Reads {
         let name = self.word(at);
         let method = self.after_dot(at);
+        let rebound = names.rebound.contains(name);
+        let value = names.values.get(name);
+        let import = names.imported.get(name);
         let found = match names.bodies.get(name) {
+            // One of two values: `except ImportError:` before the `def`, or `load = wrap(load)` after it.
+            Some(_) if !method && (rebound || value.is_some() || import.is_some()) => {
+                return Reads::Unsure;
+            }
             Some(bodies) => bodies,
             None if method => return Reads::Nothing,
-            None if PLAIN.contains(&name) && !names.values.contains_key(name) => {
+            None if PLAIN.contains(&name) && !rebound && value.is_none() && import.is_none() => {
                 return Reads::Nothing;
             }
             // A variable of a function around this one: its value comes from the caller.
@@ -447,17 +491,29 @@ impl File<'_> {
             {
                 return Reads::Unsure;
             }
-            None => match (names.values.get(name), names.imported.get(name)) {
+            None if rebound => return Reads::Unsure,
+            None => match (value, import) {
                 (Some(values), None) if !names.changed.contains(name) => values,
                 (None, Some(true)) => return Reads::Nothing,
-                (None, None) if names.star => return Reads::Nothing,
+                (None, None) if names.star && !names.changed.contains(name) => {
+                    return Reads::Nothing;
+                }
                 _ => return Reads::Unsure,
             },
         };
         if seen.iter().any(|s| s == name) {
             return Reads::Nothing;
         }
+        if seen.len() >= MAX_NAMES {
+            return Reads::Unsure;
+        }
         seen.push(name.to_owned());
+        let decorators = names.decorators.get(name).into_iter().flatten();
+        for decorator in decorators {
+            if self.reads(decorator, names, uses, seen) > Reads::Batch {
+                return Reads::Unsure;
+            }
+        }
         let mut each: Vec<_> = found
             .iter()
             .map(|body| self.reads(body, names, uses, seen))
