@@ -99,14 +99,20 @@ impl PlatformError {
                 )
             }
         };
-        serde_json::json!({"error": {
+        let mut doc = serde_json::json!({"error": {
             "code": code,
             "class": class,
             "sqlstate": sqlstate,
             "message": message,
             "hint": hint,
             "request_id": request_id,
-        }})
+        }});
+        if let Self::Api(e) = self
+            && let Some(details) = &e.details
+        {
+            doc["error"]["details"] = details.clone();
+        }
+        doc
     }
 }
 
@@ -127,6 +133,9 @@ pub(crate) struct ApiError {
     pub(crate) hint: Option<String>,
     /// The `X-Request-Id` header, the support id.
     pub(crate) request_id: Option<String>,
+    /// `error.details` as the platform sent it, e.g. a list of problems. Not cleaned: printing it is up to who
+    /// knows its shape.
+    pub(crate) details: Option<Value>,
 }
 
 impl ApiError {
@@ -149,6 +158,10 @@ impl ApiError {
             hint: field("hint"),
             // The platform names the request in the body (`support_id`); a proxy may only set the header.
             request_id: field("support_id").or_else(|| resp.header("x-request-id").map(clean)),
+            details: err
+                .and_then(|e| e.get("details"))
+                .filter(|d| !d.is_null())
+                .cloned(),
         }
     }
 }
@@ -361,6 +374,7 @@ mod tests {
                 message: "m".to_owned(),
                 hint: None,
                 request_id: None,
+                details: None,
             }))
         };
         for (e, want) in [
@@ -381,7 +395,7 @@ mod tests {
 
     #[test]
     fn json_errors_carry_every_field() {
-        let e = PlatformError::Api(Box::new(ApiError {
+        let mut api = ApiError {
             status: 404,
             code: Some("not_found".to_owned()),
             class: Some("KRISHIV_NO_SUCH_COMPUTE".to_owned()),
@@ -389,12 +403,17 @@ mod tests {
             message: "no compute `x`".to_owned(),
             hint: Some("list them".to_owned()),
             request_id: Some("0123".to_owned()),
-        }));
+            details: None,
+        };
+        let e = PlatformError::Api(Box::new(api.clone()));
         assert_eq!(
             e.to_json(),
             serde_json::json!({"error": {"code": "not_found", "class": "KRISHIV_NO_SUCH_COMPUTE",
                 "sqlstate": "42000", "message": "no compute `x`", "hint": "list them", "request_id": "0123"}})
         );
+        api.details = Some(serde_json::json!({"problems": []}));
+        let doc = PlatformError::Api(Box::new(api)).to_json();
+        assert_eq!(doc["error"]["details"], serde_json::json!({"problems": []}));
         let mut err = Vec::new();
         assert_eq!(
             finish(

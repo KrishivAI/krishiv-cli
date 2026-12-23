@@ -159,6 +159,11 @@ impl StoreEnv {
         Ok(all.remove(profile).map(|t| (t, TokenSource::File(path))))
     }
 
+    /// Every stored profile; the environment's token is not one.
+    pub(crate) fn profiles(&self) -> Result<BTreeMap<String, StoredToken>, StoreError> {
+        read_file(&self.credentials_path()?)
+    }
+
     /// Checks, before a token is issued, that `save` can work: the storage is a file, the file (if any) is
     /// readable, private and of a known version, and its folder can be written. Returns the path.
     pub(crate) fn prepare(&self) -> Result<PathBuf, StoreError> {
