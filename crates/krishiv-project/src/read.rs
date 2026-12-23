@@ -130,8 +130,8 @@ pub(crate) fn columns(file: &str, text: &str) -> Result<Vec<(String, String)>, P
     })
 }
 
-/// True for a name a project, target, parameter or task may have: a lower-case letter, then lower-case
-/// letters, digits, `-` and `_`, 63 at most.
+/// True for a name a project, target or parameter may have: a lower-case letter, then lower-case
+/// letters, digits, `-` and `_`, 63 at most. Task keys follow the platform: [`check_task_key`].
 pub(crate) fn is_name(text: &str) -> bool {
     text.len() <= 63
         && text.starts_with(|c: char| c.is_ascii_lowercase())
@@ -450,19 +450,15 @@ fn job(mut f: Fields) -> Read<Job> {
         }
         None => 0,
     };
+    let tasks_line = f
+        .left
+        .iter()
+        .find(|e| e.key == "tasks")
+        .map_or(line, |e| e.line);
     let mut tasks = BTreeMap::new();
     let mut waits = Vec::new();
     for entry in f.entries("tasks")? {
-        check_name(&entry.key, "task", entry.line)?;
-        if entry.key.contains('-') {
-            return Err(Fault::new(
-                entry.line,
-                format!(
-                    "`{}` is not a task name: the platform's task keys have no `-`; use `_`",
-                    entry.key
-                ),
-            ));
-        }
+        check_task_key(&entry.key, entry.line)?;
         let read = task(entry.value)?;
         waits.extend(read.after.iter().map(|a| (entry.line, a.clone())));
         tasks.insert(entry.key, read);
@@ -473,7 +469,7 @@ fn job(mut f: Fields) -> Read<Job> {
     }
     if tasks.len() > MAX_TASKS {
         return Err(Fault::new(
-            line,
+            tasks_line,
             format!("a job has at most {MAX_TASKS} tasks, the platform's limit"),
         ));
     }
@@ -709,6 +705,27 @@ fn check_name(name: &str, what: &str, line: usize) -> Read<()> {
     }
 }
 
+/// The platform's task key, `[a-z][a-z0-9_]{0,63}`: no `-`, and one character more than [`is_name`].
+fn check_task_key(key: &str, line: usize) -> Read<()> {
+    let valid = key.len() <= 64
+        && key.starts_with(|c: char| c.is_ascii_lowercase())
+        && key
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_');
+    if valid {
+        return Ok(());
+    }
+    let message = if key.contains('-') {
+        format!("`{key}` is not a task name: the platform's task keys have no `-`; use `_`")
+    } else {
+        format!(
+            "`{key}` is not a task name: use lower-case letters, digits and `_`, a letter first, \
+             64 at most"
+        )
+    };
+    Err(Fault::new(line, message))
+}
+
 fn check_node_placeholders(node: &Node, params: &BTreeMap<String, Param>) -> Read<()> {
     match &node.value {
         Value::Null => Ok(()),
@@ -809,8 +826,25 @@ mod tests {
         };
         assert!(Project::parse(&job(100)).is_ok());
         let e = fault(&job(101));
-        assert!(e.starts_with("krishiv.yaml:5: "), "{e}");
+        assert!(e.starts_with("krishiv.yaml:6: "), "{e}");
         assert!(e.contains("at most 100 tasks"), "{e}");
+    }
+
+    #[test]
+    fn a_task_key_is_as_long_as_the_platform_takes() {
+        let job = |key: &str| {
+            format!(
+                "format: 1\nproject: p\nresources:\n  job/j:\n    compute: c\n    tasks:\n      \
+                 {key}: {{ sql: a.sql }}\n"
+            )
+        };
+        assert!(Project::parse(&job(&"t".repeat(64))).is_ok());
+        for key in ["t".repeat(65), "Load".into()] {
+            let e = fault(&job(&key));
+            assert!(e.starts_with("krishiv.yaml:7: "), "{e}");
+            assert!(e.contains("letters, digits and `_`"), "{e}");
+        }
+        assert!(fault(&job("a-b")).contains("have no `-`"));
     }
 
     #[test]
