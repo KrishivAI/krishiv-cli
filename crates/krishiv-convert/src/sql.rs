@@ -111,16 +111,9 @@ fn is_mask(source: &str, tokens: &[Token], at: usize) -> bool {
             .is_some_and(|t| !matches!(t.kind, Kind::Symbol(b'(' | b',' | b'<')))
 }
 
-/// Whether the query reads a stream: `STREAM(t)` or `STREAM t`.
+/// Whether the query reads a stream: `STREAM(t)` or `STREAM t` where a table stands, also after a comma.
 pub(crate) fn reads_stream(sql: &str) -> bool {
-    tokens(sql).is_ok_and(|tokens| {
-        tokens.windows(2).any(|pair| match pair {
-            [before, stream] => {
-                word(sql, stream, "STREAM") && ["FROM", "JOIN"].iter().any(|w| word(sql, before, w))
-            }
-            _ => false,
-        })
-    })
+    tokens(sql).is_ok_and(|tokens| live_prefixes(sql, &tokens).stream)
 }
 
 fn word(source: &str, token: &Token, expected: &str) -> bool {
@@ -137,6 +130,8 @@ struct Live {
     prefixes: Vec<Range<usize>>,
     /// The tokens of the others, when nothing in the statement is called `live`.
     unsure: Vec<usize>,
+    /// Whether a table is read with `STREAM`.
+    stream: bool,
 }
 
 /// One level of brackets, while looking for table names.
@@ -245,6 +240,7 @@ fn live_prefixes(source: &str, tokens: &[Token]) -> Live {
                 }
             }
             Kind::Word if TABLE_NEXT.iter().any(|w| word(source, token, w)) => {
+                live.stream |= here && level.tables && word(source, token, "STREAM");
                 table = true;
                 level.tables |= word(source, token, "JOIN");
             }
@@ -387,13 +383,43 @@ impl Statement<'_, '_> {
         items
     }
 
-    /// The token after a name such as `a.b.c` at `at`.
+    /// The token after a name such as `a.b.c` at `at`. A part may be, or have in it, a parameter: `${env}_sales.a`.
     fn after_name(&self, at: usize) -> usize {
-        let mut at = at + 1;
+        let mut at = self.after_part(at);
         while self.symbol(at, b'.') {
-            at += 2;
+            at = self.after_part(at + 1);
         }
         at.min(self.tokens.len())
+    }
+
+    /// The token after one part of a name.
+    fn after_part(&self, from: usize) -> usize {
+        let mut at = from;
+        loop {
+            at = self.after_parameter(at).unwrap_or(at + 1);
+            let joined = at
+                .checked_sub(1)
+                .and_then(|i| self.tokens.get(i))
+                .zip(self.tokens.get(at))
+                .is_some_and(|(before, next)| {
+                    before.range.end == next.range.start
+                        && (matches!(next.kind, Kind::Word | Kind::Quoted)
+                            || self.after_parameter(at).is_some())
+                });
+            if !joined {
+                return at;
+            }
+        }
+    }
+
+    /// The token after the parameter `${name}` at `at`. `None` when there is none.
+    fn after_parameter(&self, at: usize) -> Option<usize> {
+        if !(self.symbol(at, b'$') && self.symbol(at + 1, b'{')) {
+            return None;
+        }
+        (at + 2..self.tokens.len())
+            .find(|&i| self.symbol(i, b'}'))
+            .map(|close| close + 1)
     }
 
     /// The name at `from..to` without `LIVE.`.
@@ -766,14 +792,22 @@ impl Statement<'_, '_> {
         if name.chars().all(plain) {
             name.replace('.', "_")
         } else {
-            let parts: Vec<_> = tokens(&name)
-                .unwrap_or_default()
-                .into_iter()
-                .filter(|t| t.kind != Kind::Symbol(b'.'))
-                .filter_map(|t| name.get(t.range))
-                .map(|part| part.trim_matches('`'))
-                .collect();
-            format!("`{}`", parts.join("_"))
+            let mut flow = String::new();
+            let mut parameter = false;
+            for token in tokens(&name).unwrap_or_default() {
+                match token.kind {
+                    Kind::Symbol(b'{') => parameter = true,
+                    Kind::Symbol(b'}') => parameter = false,
+                    _ => {}
+                }
+                let text = name.get(token.range).unwrap_or_default();
+                // A dot in `${a.b}` is part of the parameter's name.
+                flow.push_str(match token.kind {
+                    Kind::Symbol(b'.') if !parameter => "_",
+                    _ => text.trim_matches('`'),
+                });
+            }
+            format!("`{flow}`")
         }
     }
 

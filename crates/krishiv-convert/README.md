@@ -37,6 +37,7 @@ tables: everyone who may read the schema would see them.
 
 A Python function becomes `table` when it reads a stream, and `materialized_view` when it does not. When the reader
 cannot tell, `dlt.table` stays and the report says so: a wrong guess could give other data without an error.
+It cannot tell when the function uses a name that the file does not explain, such as a helper from another module.
 
 The mapping follows the public Databricks documentation (read in December 2026) and Spark 4.3.0's grammar and
 `pyspark.pipelines`. `CREATE LIVE TABLE`, `CREATE LIVE VIEW` and `APPLY CHANGES INTO` are older forms that the current
