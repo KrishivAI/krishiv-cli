@@ -36,7 +36,7 @@ pub struct ApiArgs {
     /// The JSON body of a POST, PUT or PATCH, from a file or from stdin (`-`).
     #[arg(long, value_name = "PATH", conflicts_with = "fields")]
     pub(crate) from_file: Option<PathBuf>,
-    /// Follow every page of a list and print one `{"items": [...]}`. GET only.
+    /// Follow every page of a list and print one `{"items": [...]}`, re-written as JSON. GET only.
     #[arg(long)]
     pub(crate) all: bool,
     /// Answer yes to the confirmation of a PUT or DELETE.
@@ -135,6 +135,11 @@ pub(crate) fn call(args: &ApiArgs, env: &StoreEnv, io: &mut Io<'_>) -> Result<()
     }
     if args.from_file.is_some() && !method.has_body() {
         return Err(usage("--from-file is for POST, PUT and PATCH"));
+    }
+    // The body takes all of stdin, so no answer could be read from it afterwards.
+    let asks = matches!(method, Method::Put | Method::Delete) && !args.yes && !args.dry_run;
+    if asks && args.from_file.as_deref() == Some(Path::new("-")) {
+        return Err(usage("--from-file - leaves no way to ask; add --yes"));
     }
     let fields = parse_fields(&args.fields)?;
     let mut path = args.path.clone();
@@ -548,6 +553,7 @@ mod tests {
             (&["GET", "/a", "--field", "x=1", "--field", "x=2"], "twice"),
             (&["POST", "/a", "--from-file", "-"], "the body is not JSON"),
             (&["POST", "/a", "--from-file", "/nonexistent/x"], "reading"),
+            (&["PUT", "/a", "--from-file", "-"], "add --yes"),
         ] {
             let ran = run(args, vec![]);
             assert_eq!(ran.code, 2, "{args:?}: {}", ran.message);
