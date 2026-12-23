@@ -1,0 +1,25 @@
+format: 1
+project: {{project}}
+
+# Where `krishiv plan` and `krishiv deploy` go. Set your platform's address and workspaces.
+targets:
+  staging: { platform: https://krishiv.example.com, workspace: staging, default: true }
+  prod: { platform: https://krishiv.example.com, workspace: production }
+
+resources:
+  schema/workspace.sales: {}
+
+  # The job's input. `krishiv dev` reads it from data/workspace.sales.raw_orders/.
+  table/workspace.sales.raw_orders:
+    columns: schema/raw_orders.yaml
+    protect: true # a deploy never drops it
+
+  compute/etl-small: { size: small, idle_stop: 20m }
+
+  job/daily_revenue:
+    compute: etl-small
+    trigger: { cron: "0 2 * * *", tz: UTC }
+    retries: 2
+    tasks:
+      load: { sql: sql/load_orders.sql }
+      revenue: { sql: sql/daily_revenue.sql, after: load }

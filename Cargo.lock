@@ -390,6 +390,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "krishiv-project"
+version = "0.1.0"
+dependencies = [
+ "aws-lc-rs",
+ "clap",
+ "krishiv-client",
+ "saphyr-parser",
+ "serde_json",
+ "tempfile",
+ "thiserror",
+]
+
+[[package]]
 name = "lazy_static"
 version = "1.5.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
