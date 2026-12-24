@@ -49,7 +49,7 @@ pub mod commands {
     pub use crate::approvals::{ApprovalsArgs, run_approvals};
     pub use crate::login::{LoginArgs, run_login};
     pub use crate::mcp::{McpArgs, run_mcp};
-    pub use crate::platform::{InitArgs, PlatformArgs, PlatformCommand, run_platform};
+    pub use crate::platform::{InitArgs, PlatformArgs, PlatformCommand, SetupArgs, run_platform};
     pub use crate::raw::{ApiArgs, run_api};
     pub use crate::sql::{Format, SqlArgs, run_sql};
 }
