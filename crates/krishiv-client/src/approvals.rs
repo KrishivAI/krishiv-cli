@@ -162,11 +162,13 @@ pub(crate) fn approvals(
             if !*yes {
                 show(out, &p);
                 // What the person has not seen is not accepted from a prompt.
-                if p.pointer("/payload/held").and_then(Value::as_str) != Some("here") {
-                    return Err(PlatformError::Usage(
-                        "the change is not shown here; read it in the console and accept it there"
-                            .to_owned(),
-                    ));
+                if p.pointer("/payload/held").and_then(Value::as_str) != Some("here")
+                    || p.pointer("/payload/arguments").is_none_or(Value::is_null)
+                {
+                    return Err(PlatformError::Usage(format!(
+                        "the change of {} is not shown here; read it in the console and accept it there",
+                        api::clean(id)
+                    )));
                 }
                 let _ = write!(out, "Apply this change? [y/N] ");
                 let _ = out.flush();
@@ -205,11 +207,10 @@ fn waiting(p: &Value, now: &str) -> Result<(), PlatformError> {
             text(p, "id")
         )));
     }
-    // To the second: the first 19 characters of two UTC times sort as the times do.
+    // To the second. A time that cannot be read is left to the platform, which decides.
     let expires = text(p, "expires_at");
-    if expires
-        .get(..19)
-        .zip(now.get(..19))
+    if api::epoch_of(&expires)
+        .zip(api::epoch_of(now))
         .is_some_and(|(e, n)| e <= n)
     {
         return Err(PlatformError::Other(format!(
@@ -247,7 +248,10 @@ fn show(out: &mut dyn Write, p: &Value) {
     }
     match p.get("payload") {
         Some(payload) if payload.get("held").and_then(Value::as_str) == Some("here") => {
-            let arguments = payload.get("arguments").unwrap_or(&Value::Null);
+            let Some(arguments) = payload.get("arguments").filter(|a| !a.is_null()) else {
+                let _ = writeln!(out, "change: not in the platform's answer");
+                return;
+            };
             // JSON escapes control characters; `clean` also removes the ones that reorder text.
             let pretty = serde_json::to_string_pretty(arguments).unwrap_or_default();
             let _ = writeln!(out, "change:");
@@ -384,6 +388,24 @@ mod tests {
         );
         assert_eq!(result, Ok(()));
         assert_eq!(requests.len(), 2);
+    }
+
+    #[test]
+    fn a_change_that_is_not_in_the_answer_is_not_asked_about() {
+        let mut bare = proposal("open", "here");
+        bare["payload"] = json!({"held": "here", "sha256": "ab"});
+        let (out, requests, result) = run(accept(false), true, "y\n", vec![ok(&bare)]);
+        assert_eq!(result, Err(crate::api::EXIT_USAGE));
+        assert_eq!(requests.len(), 1);
+        assert!(!out.contains("null") && !out.contains("[y/N]"), "{out}");
+    }
+
+    #[test]
+    fn an_expiry_with_an_offset_is_read_as_its_instant() {
+        let mut p = proposal("open", "here");
+        p["expires_at"] = json!("2027-01-01T11:00:00-01:00");
+        assert!(waiting(&p, "2027-01-01T11:30:00Z").is_ok());
+        assert!(waiting(&p, "2027-01-01T12:00:00Z").is_err());
     }
 
     #[test]

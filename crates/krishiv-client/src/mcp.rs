@@ -8,6 +8,7 @@ use serde_json::json;
 
 use crate::api::{self, PlatformError, client_for, profile_name};
 use crate::http::is_loopback;
+use crate::platform::emit;
 use crate::sql::segment;
 use crate::token_store::StoreEnv;
 
@@ -69,6 +70,11 @@ fn platform_host(args: &ConfigArgs, env: &StoreEnv) -> Result<String, PlatformEr
         return Ok(host.clone());
     }
     let profile = profile_name(args.profile.as_deref());
+    // A named profile means its platform, not the one of an environment token.
+    let mut env = env.clone();
+    if args.profile.is_some() {
+        env.token = None;
+    }
     let (stored, _) = env.load(&profile)?.ok_or_else(|| {
         PlatformError::Auth(format!(
             "no platform to name (profile `{profile}`); run `krishiv login https://<host>` or set \
@@ -147,13 +153,13 @@ pub(crate) fn config(
             json!({"mcpServers": {"krishiv": {"type": "http", "url": url}}}).to_string()
         }
     };
-    let _ = writeln!(out, "{text}");
-    Ok(())
+    emit(out, &text)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::token_store::StoredToken;
 
     fn run(client: McpClient, compute: Option<&str>) -> String {
         let args = ConfigArgs {
@@ -212,6 +218,37 @@ mod tests {
         let text = String::from_utf8(out).unwrap();
         assert!(text.contains("https://mcp.example"), "{text}");
         assert!(text.contains("/mcp/c/a%22%3B%20rm%20-rf%20~\n"), "{text}");
+    }
+
+    #[test]
+    fn a_named_profile_wins_over_the_environments_token_and_host() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut env = StoreEnv {
+            credentials: Some(dir.path().join("credentials.json")),
+            ..StoreEnv::default()
+        };
+        env.save(
+            "local",
+            StoredToken {
+                host: "http://localhost:8470".to_owned(),
+                token: "kcli_t".to_owned(),
+                expires_at: None,
+            },
+        )
+        .unwrap();
+        env.token = Some("kpat_t".to_owned());
+        env.host = Some("https://platform.example".to_owned());
+        let args = ConfigArgs {
+            client: McpClient::Claude,
+            workspace: Some("default".into()),
+            compute: None,
+            profile: Some("local".into()),
+            mcp_host: None,
+        };
+        let mut out = Vec::new();
+        config(&args, None, &env, &mut out).unwrap();
+        let text = String::from_utf8(out).unwrap();
+        assert!(text.contains("http://localhost:8470/"), "{text}");
     }
 
     #[test]

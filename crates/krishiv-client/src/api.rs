@@ -352,6 +352,50 @@ pub(crate) fn rfc3339(epoch_seconds: u64) -> String {
     )
 }
 
+/// The instant an RFC 3339 time names, in whole seconds since the Unix epoch; `None` when it is not one.
+pub(crate) fn epoch_of(time: &str) -> Option<i64> {
+    let number = |from: usize, len: usize| -> Option<i64> {
+        let digits = time.get(from..from + len)?;
+        digits.bytes().all(|b| b.is_ascii_digit()).then_some(())?;
+        digits.parse().ok()
+    };
+    let is = |at: usize, any: &str| {
+        time.as_bytes()
+            .get(at)
+            .is_some_and(|b| any.as_bytes().contains(b))
+    };
+    if !(is(4, "-") && is(7, "-") && is(10, "Tt ") && is(13, ":") && is(16, ":")) {
+        return None;
+    }
+    let (year, month, day) = (number(0, 4)?, number(5, 2)?, number(8, 2)?);
+    let clock = number(11, 2)? * 3600 + number(14, 2)? * 60 + number(17, 2)?;
+    let mut rest = time.get(19..)?;
+    if let Some(fraction) = rest.strip_prefix('.') {
+        rest = fraction.trim_start_matches(|c: char| c.is_ascii_digit());
+    }
+    let offset = if rest.eq_ignore_ascii_case("z") {
+        0
+    } else {
+        let at = time.len().checked_sub(rest.len())?;
+        if !(rest.len() == 6 && is(at, "+-") && is(at + 3, ":")) {
+            return None;
+        }
+        let seconds = number(at + 1, 2)? * 3600 + number(at + 4, 2)? * 60;
+        if rest.starts_with('-') {
+            -seconds
+        } else {
+            seconds
+        }
+    };
+    // Howard Hinnant's `days_from_civil`, years counted from March.
+    let year = if month <= 2 { year - 1 } else { year };
+    let era = year.div_euclid(400);
+    let yoe = year.rem_euclid(400);
+    let doy = (153 * ((month + 9) % 12) + 2) / 5 + day - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    Some((era * 146_097 + doe - 719_468) * 86_400 + clock - offset)
+}
+
 /// Days since 1970-01-01 to (year, month, day); Howard Hinnant's `civil_from_days`.
 fn civil_from_days(days: u64) -> (u64, u64, u64) {
     let z = days + 719_468;
@@ -369,6 +413,29 @@ fn civil_from_days(days: u64) -> (u64, u64, u64) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn epoch_of_reads_offsets_and_fractions() {
+        for seconds in [0, 951_782_400, 1_796_822_399] {
+            assert_eq!(epoch_of(&rfc3339(seconds)), i64::try_from(seconds).ok());
+        }
+        let noon = epoch_of("2027-01-01T12:00:00Z");
+        for same in [
+            "2027-01-01T11:00:00-01:00",
+            "2027-01-01T13:30:00.25+01:30",
+            "2027-01-01t12:00:00.999999z",
+        ] {
+            assert_eq!(epoch_of(same), noon, "{same}");
+        }
+        for not in [
+            "",
+            "tomorrow",
+            "2027-01-01T12:00:00",
+            "2027-01-01T12:00:00+0100",
+        ] {
+            assert_eq!(epoch_of(not), None, "{not}");
+        }
+    }
 
     #[test]
     fn rfc3339_formats_utc() {

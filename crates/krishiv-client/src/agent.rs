@@ -6,6 +6,7 @@ use std::io::Write;
 use serde_json::{Value, json};
 
 use crate::api::{self, PlatformError};
+use crate::platform::shell_word;
 use crate::routes::{Routes, principal, table, text};
 use crate::sql::segment;
 use crate::token_store::StoreEnv;
@@ -196,7 +197,10 @@ pub(crate) fn agent(
                 show(out, &found);
             }
         }
-        AgentCommand::Review { agent } => review(&s, agent, args.json, out, err)?,
+        AgentCommand::Review { agent } => {
+            let profile = api::profile_name(args.profile.as_deref());
+            review(&s, agent, &profile, args.json, out, err)?;
+        }
         AgentCommand::Credential { command } => credential(&s, command, args.json, out, err)?,
         AgentCommand::Admit { agent, workspace } => {
             let id = id_of(&s, agent)?;
@@ -269,9 +273,20 @@ fn owner_of(s: &Routes, owner: &str) -> Result<Value, PlatformError> {
     Ok(json!({"kind": kind, "id": owner}))
 }
 
+/// Whether `agent` has the form of an agent's id; a name may also start with `sp_`.
+fn is_id(agent: &str) -> bool {
+    agent.strip_prefix("sp_").is_some_and(|rest| {
+        rest.len() == 26
+            && rest.starts_with(|c| ('0'..='7').contains(&c))
+            && rest
+                .bytes()
+                .all(|b| b"0123456789abcdefghjkmnpqrstvwxyz".contains(&b))
+    })
+}
+
 /// The agent named or identified by `agent`.
 fn find(s: &Routes, agent: &str) -> Result<Value, PlatformError> {
-    if agent.starts_with("sp_") {
+    if is_id(agent) {
         return s.get(&format!("{AGENTS}/{}", segment(agent)));
     }
     let mut named = s
@@ -295,7 +310,7 @@ fn find(s: &Routes, agent: &str) -> Result<Value, PlatformError> {
 
 /// The id of `agent`.
 fn id_of(s: &Routes, agent: &str) -> Result<String, PlatformError> {
-    if agent.starts_with("sp_") {
+    if is_id(agent) {
         return Ok(agent.to_owned());
     }
     find(s, agent)?
@@ -352,22 +367,40 @@ fn credential(
     let path = |id: &str| format!("{AGENTS}/{}/credentials", segment(id));
     match command {
         CredentialCommand::New { agent, expires_at } => {
-            let url = path(&id_of(s, agent)?);
+            let id = id_of(s, agent)?;
+            let url = path(&id);
             let body = expires_at
                 .as_ref()
                 .map_or_else(|| json!({}), |e| json!({"expires_at": e}));
             let made = s.post(&url, Some(&body))?;
+            // The secret is shown once: a credential whose secret did not arrive is named, to be revoked.
+            let lost = |e: std::io::Error| {
+                PlatformError::Other(format!(
+                    "credential {} was made but its secret could not be written ({e}); end it with `krishiv \
+                     agent credential revoke {} {}`",
+                    text(&made, "id"),
+                    api::clean(&id),
+                    text(&made, "id")
+                ))
+            };
             if json_output {
-                let _ = writeln!(out, "{made}");
-                return Ok(());
+                return writeln!(out, "{made}")
+                    .and_then(|()| out.flush())
+                    .map_err(lost);
             }
             let secret = made
                 .get("client_secret")
                 .and_then(Value::as_str)
                 .ok_or_else(|| api::missing(&url, "client_secret"))?;
-            let _ = writeln!(out, "client id:     {}", text(&made, "client_id"));
-            let _ = writeln!(out, "client secret: {}", api::clean(secret));
-            let _ = writeln!(out, "expires:       {}", text(&made, "expires_at"));
+            writeln!(
+                out,
+                "client id:     {}\nclient secret: {}\nexpires:       {}",
+                text(&made, "client_id"),
+                api::clean(secret),
+                text(&made, "expires_at")
+            )
+            .and_then(|()| out.flush())
+            .map_err(lost)?;
             let _ = writeln!(
                 err,
                 "The secret is not shown again. Keep it in your secret store, never in a prompt or a file in \
@@ -396,6 +429,7 @@ fn credential(
 fn review(
     s: &Routes,
     agent: &str,
+    profile: &str,
     json_output: bool,
     out: &mut dyn Write,
     err: &mut dyn Write,
@@ -422,7 +456,10 @@ fn review(
             // One workspace the caller may not read must not hide the others. Every other failure ends the
             // review: it says nothing about the workspaces that were not reached.
             Err(PlatformError::Api(e)) if matches!(e.status, 403 | 404) => {
-                let _ = writeln!(err, "not checked: workspace {name}: {e}");
+                // The JSON answer lists these, and stderr is left to the one error object.
+                if !json_output {
+                    let _ = writeln!(err, "not checked: workspace {name}: {e}");
+                }
                 not_checked.push(name);
             }
             Err(e) => return Err(e),
@@ -441,6 +478,8 @@ fn review(
     show(out, &found);
     // The commands take the id: a name can hold what a shell would read as more than text.
     let by_id = api::clean(&id);
+    // A command copied from here must reach the platform that was reviewed.
+    let profile = shell_word(profile);
     let _ = writeln!(out, "\nworkspaces:");
     if admitted.is_empty() {
         let _ = writeln!(out, "  none");
@@ -448,14 +487,14 @@ fn review(
     for (ws_id, name) in &admitted {
         let _ = writeln!(
             out,
-            "  {name}    remove: krishiv agent remove {by_id} -w {ws_id}"
+            "  {name}    remove: krishiv agent remove {by_id} -w {ws_id} --profile {profile}"
         );
     }
     let _ = writeln!(out, "\ncredentials:");
     table(out, &CREDENTIAL_HEADER, &credential_rows(&credentials));
     let _ = writeln!(
         out,
-        "  end one: krishiv agent credential revoke {by_id} <ID>"
+        "  end one: krishiv agent credential revoke {by_id} <ID> --profile {profile}"
     );
     let _ = writeln!(
         out,
@@ -612,6 +651,57 @@ mod tests {
     }
 
     #[test]
+    fn a_name_that_starts_like_an_id_is_looked_up() {
+        let mut named = one_agent();
+        named["name"] = json!("sp_nightly");
+        let (_, _, requests, result) = run(
+            AgentCommand::Resume {
+                agent: "sp_nightly".into(),
+            },
+            false,
+            vec![list(&[named]), ok(&one_agent())],
+        );
+        assert_eq!(result, Ok(()));
+        assert_eq!(
+            requests[1].0,
+            format!("POST /api/v1/org/agents/{SP}:resume")
+        );
+    }
+
+    #[test]
+    fn a_secret_that_cannot_be_written_names_the_credential_to_revoke() {
+        struct Closed;
+        impl Write for Closed {
+            fn write(&mut self, _: &[u8]) -> std::io::Result<usize> {
+                Err(std::io::ErrorKind::BrokenPipe.into())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        for json in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let made = json!({"id": "agc_1", "client_id": "cid", "client_secret": "s3cret"});
+            let fake = Fake::start(vec![Reply::json(201, &made)]);
+            let env = signed_in(dir.path(), &fake.url());
+            let args = AgentArgs {
+                command: AgentCommand::Credential {
+                    command: CredentialCommand::New {
+                        agent: SP.into(),
+                        expires_at: None,
+                    },
+                },
+                profile: None,
+                json,
+            };
+            let failed = agent(&args, &env, &mut Closed, &mut Vec::new()).unwrap_err();
+            let said = failed.to_string();
+            assert!(said.contains(&format!("revoke {SP} agc_1")), "{said}");
+            assert!(!said.contains("s3cret"), "{said}");
+        }
+    }
+
+    #[test]
     fn a_new_credential_prints_the_secret_once_with_a_warning() {
         let made = json!({"id": "agc_1", "client_id": "cid", "client_secret": "s3cret",
                           "created_at": "a", "expires_at": "b"});
@@ -715,6 +805,7 @@ mod tests {
         );
         assert!(out.contains("agc_1"), "{out}");
         assert!(err.contains("not checked: workspace secret"), "{err}");
+        assert!(out.contains("-w ws_a --profile "), "{out}");
     }
 
     #[test]
@@ -722,11 +813,12 @@ mod tests {
         let spaces = || list(&[json!({"id": "ws_b", "name": "secret"})]);
         let answer =
             |status: u16| Reply::json(status, &json!({"error": {"code": "x", "message": "no"}}));
-        let (out, _, _, result) = run(
+        let (out, err, _, result) = run(
             AgentCommand::Review { agent: SP.into() },
             true,
             vec![ok(&one_agent()), spaces(), answer(403), list(&[])],
         );
+        assert!(err.is_empty(), "{err}");
         assert_eq!(result, Err(crate::api::EXIT_FAILED));
         let doc: Value = serde_json::from_str(&out).unwrap();
         assert_eq!(doc["not_checked"], json!(["secret"]));

@@ -354,7 +354,7 @@ fn print_status(stdout: &str, json: bool, out: &mut dyn Write) -> Result<(), Pla
 
 /// Writes `text` and a newline to `out`. A reader that closed the pipe wants no more, so that is not an error;
 /// any other failure is, or a lost result would exit 0.
-fn emit(out: &mut dyn Write, text: &str) -> Result<(), PlatformError> {
+pub(crate) fn emit(out: &mut dyn Write, text: &str) -> Result<(), PlatformError> {
     match writeln!(out, "{text}").and_then(|()| out.flush()) {
         Err(e) if e.kind() != std::io::ErrorKind::BrokenPipe => Err(PlatformError::Other(format!(
             "cannot write the output: {e}"
@@ -364,7 +364,7 @@ fn emit(out: &mut dyn Write, text: &str) -> Result<(), PlatformError> {
 }
 
 /// `word` quoted for a POSIX shell when it needs it.
-fn shell_word(word: &str) -> String {
+pub(crate) fn shell_word(word: &str) -> String {
     if !word.is_empty()
         && word
             .bytes()
