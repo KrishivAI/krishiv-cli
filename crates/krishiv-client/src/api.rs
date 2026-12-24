@@ -352,7 +352,7 @@ pub(crate) fn rfc3339(epoch_seconds: u64) -> String {
     )
 }
 
-/// The instant an RFC 3339 time names, in whole seconds since the Unix epoch; `None` when it is not one.
+/// The instant an RFC 3339 time names, as seconds since the Unix epoch and nanoseconds; `None` when it is not one.
 pub(crate) fn epoch_of(time: &str) -> Option<(i64, u32)> {
     let number = |from: usize, len: usize| -> Option<i64> {
         let digits = time.get(from..from + len)?;
@@ -442,8 +442,9 @@ mod tests {
         assert_eq!(epoch_of("2027-01-01T13:30:00.25+01:30"), later);
         let fine = noon.map(|(s, _)| (s, 999_999_999));
         assert_eq!(epoch_of("2027-01-01t12:00:00.9999999999z"), fine);
-        let now = UNIX_EPOCH + Duration::new(86_399, 5);
-        assert_eq!(rfc3339_precise(now), "1970-01-01T23:59:59.000000005Z");
+        // `SystemTime` counts in 100 ns steps on Windows.
+        let now = UNIX_EPOCH + Duration::new(86_399, 500);
+        assert_eq!(rfc3339_precise(now), "1970-01-01T23:59:59.000000500Z");
         for not in [
             "",
             "tomorrow",
