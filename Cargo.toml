@@ -3,7 +3,7 @@ resolver = "3"
 members = ["crates/*"]
 
 [workspace.package]
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 # The engine's `krishiv` binary depends on these crates, so they build with its minimum Rust.
 rust-version = "1.97"
@@ -19,7 +19,7 @@ authors = ["The Krishiv Authors"]
 # The crypto library of the TLS stack, so a bundle's SHA-256 adds no crate.
 aws-lc-rs = { version = "1.18", default-features = false, features = ["aws-lc-sys"] }
 clap = { version = "4.6", default-features = false, features = ["std", "derive"] }
-krishiv-client = { path = "crates/krishiv-client", version = "0.1.0" }
+krishiv-client = { path = "crates/krishiv-client", version = "0.2.0" }
 rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std", "tls12"] }
 rustls-platform-verifier = { version = "0.7.1", default-features = false }
 rustix = { version = "1.1.6", default-features = false, features = ["process", "std"] }

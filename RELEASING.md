@@ -61,6 +61,6 @@ krishiv-client`) and fixed in the next version.
 against a running platform. The `release` workflow uploads `krishiv-client` only. Before the first release of
 `krishiv-project`:
 
-1. Remove `publish = false`, and give the crate a `README.md` and a `LICENSE`.
+1. Remove `publish = false`. The crate already has its `README.md` and `LICENSE`.
 2. Release `krishiv-client` first: `krishiv-project` depends on it.
 3. Upload its first version by hand, then add it as a trusted publisher and as a step of the workflow.
