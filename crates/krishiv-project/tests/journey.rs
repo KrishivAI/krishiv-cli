@@ -1378,6 +1378,11 @@ fn late_orders() -> Value {
     })
 }
 
+/// The alert list narrowed to `late`, as `export` reads it first.
+fn listed() -> (u16, Value) {
+    (200, json!({"items": [{"id": "a-1", "name": "late"}]}))
+}
+
 fn manifest(root: &Path) -> String {
     std::fs::read_to_string(root.join("krishiv.yaml")).unwrap_or_else(|e| unreachable!("{e}"))
 }
@@ -1390,7 +1395,12 @@ fn export_prints_the_object_and_changes_nothing() {
     let exported = json!({"address": "alert/late", "spec": late_orders()});
     reply(
         &platform,
-        [(200, exported.clone()), (200, exported.clone())],
+        [
+            listed(),
+            (200, exported.clone()),
+            listed(),
+            (200, exported.clone()),
+        ],
     );
 
     let (code, yaml, _) = object(root.path(), &platform, &["export", "alert/late"]);
@@ -1402,9 +1412,10 @@ fn export_prints_the_object_and_changes_nothing() {
     assert_eq!(code, 0);
     assert_eq!(serde_json::from_str::<Value>(&out).ok(), Some(exported));
 
-    let asked = "GET /api/v1/w/staging/alerts/late/export";
+    let list = "GET /api/v1/w/staging/alerts?name=late";
+    let asked = "GET /api/v1/w/staging/alerts/a-1/export";
     let lines: Vec<_> = sent(&platform).into_iter().map(|(line, _)| line).collect();
-    assert_eq!(lines, [asked, asked]);
+    assert_eq!(lines, [list, asked, list, asked]);
     assert_eq!(manifest(root.path()), before);
 }
 
@@ -1417,7 +1428,7 @@ fn an_imported_object_is_planned_as_it_was_exported() {
         let before = manifest(root.path());
         let platform = FakePlatform::new(first_plan);
         let exported = json!({"address": "alert/late", "spec": late_orders()});
-        reply(&platform, [(200, exported.clone())]);
+        reply(&platform, [listed(), (200, exported.clone())]);
 
         let (code, out, err) = object(root.path(), &platform, &["import", "alert/late"]);
         assert_eq!((code, err.as_str()), (0, ""), "{template}");
@@ -1471,9 +1482,28 @@ fn import_refuses_without_touching_the_file() {
             1,
         ),
     ] {
-        reply(&platform, [(status, answer.clone())]);
+        reply(&platform, [listed(), (status, answer.clone())]);
         let (code, out, err) = object(root.path(), &platform, &["import", "alert/late"]);
         assert_eq!((code, out.as_str()), (expected, ""), "{answer}: {err}");
+    }
+    // The list answers without the object, or with an id that no path can hold.
+    for (items, why) in [
+        (json!([]), "there is no alert/late you can read"),
+        (
+            json!([{"id": "a-1", "name": "early"}]),
+            "there is no alert/late you can read",
+        ),
+        (
+            json!([{"id": "../x", "name": "late"}]),
+            "not one a path can hold",
+        ),
+    ] {
+        let before = sent(&platform).len();
+        reply(&platform, [(200, json!({"items": items}))]);
+        let (code, out, err) = object(root.path(), &platform, &["import", "alert/late"]);
+        assert_eq!((code, out.as_str()), (1, ""), "{err}");
+        assert!(err.contains(why), "{err}");
+        assert_eq!(sent(&platform).len(), before + 1);
     }
     assert_eq!(manifest(root.path()), before);
 }

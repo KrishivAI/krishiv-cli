@@ -91,12 +91,13 @@ fn fetch(
     target: &Target,
     connect: &mut Connect<'_>,
 ) -> Result<Value, ProjectError> {
-    let path = crate::api::export_path(&target.workspace, address).ok_or_else(|| {
+    let unsupported = || {
         ProjectError::Usage(format!(
             "{address}: only a `saved_query`, a `dashboard` and an `alert` can be exported in this version"
         ))
-    })?;
-    // The name becomes part of the path.
+    };
+    let list = crate::api::object_list_path(&target.workspace, address).ok_or_else(unsupported)?;
+    // The name becomes part of the list's query.
     let name = address.name();
     let fits = name.len() <= MAX_NAME
         && name.starts_with(|c: char| c.is_ascii_lowercase())
@@ -112,8 +113,18 @@ fn fetch(
         });
     }
     let mut platform = connect(&target.platform)?;
-    let answer = platform.send("GET", &path, Body::Empty)?.json()?;
     let failed = |why: &str| ProjectError::Failed(format!("the platform's export: {why}"));
+    let found = platform.send("GET", &list, Body::Empty)?.json()?;
+    let id = id_of(&found, name)
+        .map_err(|why| failed(&why))?
+        .ok_or_else(|| {
+            ProjectError::Failed(format!(
+                "there is no {address} you can read in workspace `{}`",
+                target.workspace
+            ))
+        })?;
+    let path = crate::api::export_path(&target.workspace, address, &id).ok_or_else(unsupported)?;
+    let answer = platform.send("GET", &path, Body::Empty)?.json()?;
     let got = text(&answer, "address").map_err(|why| failed(&why))?;
     if got != address.to_string() {
         return Err(failed(&format!("it is of `{got}`, not of `{address}`")));
@@ -123,6 +134,26 @@ fn fetch(
         .filter(|spec| spec.is_object())
         .cloned()
         .ok_or_else(|| failed("it has no `spec`"))
+}
+
+/// The id of the object called `name` on a page of its list.
+fn id_of(page: &Value, name: &str) -> Result<Option<String>, String> {
+    let Some(item) = crate::remote::list(page, "items")?
+        .iter()
+        .find(|item| item.get("name").and_then(Value::as_str) == Some(name))
+    else {
+        return Ok(None);
+    };
+    let id = text(item, "id")?;
+    // The id becomes part of the path.
+    if id.is_empty()
+        || !id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+    {
+        return Err("an object's id is not one a path can hold".to_owned());
+    }
+    Ok(Some(id.to_owned()))
 }
 
 fn declaration(address: &Address, spec: &Value) -> Result<Vec<String>, ProjectError> {
