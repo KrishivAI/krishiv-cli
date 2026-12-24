@@ -93,6 +93,15 @@ impl Routes {
         answer(&self.client, &resp)
     }
 
+    /// `PATCH path` with `body`.
+    pub(crate) fn patch(&self, path: &str, body: &Value) -> Result<Value, PlatformError> {
+        let bytes = body.to_string().into_bytes();
+        let resp = self
+            .client
+            .send("PATCH", path, Some(&self.token), Some(&bytes))?;
+        answer(&self.client, &resp)
+    }
+
     /// `DELETE path`.
     pub(crate) fn delete(&self, path: &str) -> Result<(), PlatformError> {
         let resp = self.client.send("DELETE", path, Some(&self.token), None)?;

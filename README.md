@@ -25,9 +25,16 @@ krishiv agent credential new nightly         # the client secret is shown this o
 krishiv agent suspend nightly --reason "..." # also: list, show, review, resume, remove
 krishiv mcp config --client claude -w prod --mcp-host mcp.example.com   # the setup to paste into an MCP client
 krishiv approvals -w prod                    # changes agents proposed (--state all: decided ones too); also: show, accept, reject
+
+krishiv compute create etl -w prod --size M --idle-timeout 15m   # `compute sizes` lists the sizes
+krishiv compute start etl -w prod            # waits until it runs; also: stop, restart, resize, edit, delete, list, show
+krishiv audit search -w prod --action compute. --since 7d   # newest first; also: show, actions
 ```
 
 `approvals accept` shows the change and asks first. It needs `--yes` when there is no terminal to ask at.
+`compute start`, `stop`, `restart` and `resize` wait up to 10 minutes (`--timeout 30m`, or `--no-wait`). `compute delete`
+asks first; without a terminal it needs `--yes`. `audit search` covers the last 24 hours unless `--since` says otherwise,
+and at most 31 days.
 `agent review` lists an agent's workspaces and credentials, not its roles and grants; it fails when it could not
 check a workspace. `mcp config` needs `--mcp-host` unless the platform is on this machine.
 
