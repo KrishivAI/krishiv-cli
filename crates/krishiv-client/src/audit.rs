@@ -2,13 +2,13 @@
 //! `krishiv audit`: search a workspace's audit log and read one record.
 
 use std::io::Write;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde_json::{Value, json};
 
 use crate::api::{self, PlatformError};
 use crate::duration::seconds;
-use crate::routes::{Routes, principal, table, text};
+use crate::routes::{MAX_PAGES, Routes, principal, table, text};
 use crate::sql::segment;
 use crate::token_store::StoreEnv;
 
@@ -60,7 +60,7 @@ pub(crate) struct Search {
     /// How it ended.
     #[arg(long, value_enum)]
     outcome: Option<Outcome>,
-    /// From this time on: RFC 3339, or how long ago, such as `2h` (default: 24 hours before `--until`; at most 31 days).
+    /// From this time on: RFC 3339, or how long ago, such as `2h` (default: 24 hours before `--until`; less than 31 days).
     #[arg(long, value_name = "TIME")]
     since: Option<String>,
     /// Up to this time: RFC 3339, or how long ago (default: now).
@@ -184,13 +184,20 @@ impl Search {
     }
 }
 
-/// The time `given` names: RFC 3339 as it is, a duration as that long before `now`.
+/// The time `given` names, as RFC 3339 in UTC: a time, or a duration as that long before `now`.
 fn time(flag: &str, given: Option<&str>, now: SystemTime) -> Result<Option<String>, PlatformError> {
     let Some(given) = given else {
         return Ok(None);
     };
-    if api::epoch_of(given).is_some() {
-        return Ok(Some(given.to_owned()));
+    if let Some((at, nanos)) = api::epoch_of(given) {
+        let at = u64::try_from(at).map_err(|_| {
+            PlatformError::Usage(format!("{flag} `{}` is before 1970", api::clean(given)))
+        })?;
+        return Ok(Some(if nanos == 0 {
+            api::rfc3339(at)
+        } else {
+            api::rfc3339_precise(UNIX_EPOCH + Duration::new(at, nanos))
+        }));
     }
     let now = now
         .duration_since(UNIX_EPOCH)
@@ -208,7 +215,7 @@ fn time(flag: &str, given: Option<&str>, now: SystemTime) -> Result<Option<Strin
 }
 
 /// Up to `limit` records, and whether there are more. Each request is itself audited, so no more pages are read
-/// than `limit` needs.
+/// than `limit` needs, and never more than `MAX_PAGES`.
 fn search_pages(
     s: &Routes,
     base: &str,
@@ -217,7 +224,7 @@ fn search_pages(
 ) -> Result<(Vec<Value>, bool), PlatformError> {
     let mut found: Vec<Value> = Vec::new();
     let mut next: Option<String> = None;
-    loop {
+    for _ in 0..MAX_PAGES {
         let mut url = format!(
             "{base}?page_size={}{query}",
             (limit - found.len()).min(PAGE)
@@ -246,6 +253,7 @@ fn search_pages(
             return Ok((found, false));
         }
     }
+    Ok((found, true))
 }
 
 fn records(out: &mut dyn Write, found: &[Value]) {
@@ -356,7 +364,6 @@ mod tests {
     use crate::fake::{Fake, Reply};
     use crate::testing::{list, ok, signed_in};
     use clap::Parser;
-    use std::time::Duration;
 
     const WS: &str = "ws_01jde6x3rgf8xsrbaebxn7q34x";
 
@@ -402,7 +409,7 @@ mod tests {
     fn search_sends_its_filters() {
         let (out, requests, result) = run(
             "search --principal usr_1 --actor sp_1 --action compute. --outcome denied --since 2h \
-             --until 2026-12-24T11:30:00+01:00",
+             --until 2026-12-24T11:30:00.5+01:00",
             vec![list(&[record("aud_1")])],
         );
         assert_eq!(result, Ok(()));
@@ -410,7 +417,7 @@ mod tests {
             requests,
             [
                 "GET audit?page_size=50&principal=usr_1&actor=sp_1&action=compute.&outcome=denied\
-              &from=2026-12-24T10%3A00%3A00Z&to=2026-12-24T11%3A30%3A00%2B01%3A00"
+              &from=2026-12-24T10%3A00%3A00Z&to=2026-12-24T10%3A30%3A00.500000000Z"
             ]
         );
         assert!(
@@ -441,8 +448,43 @@ mod tests {
     }
 
     #[test]
+    fn search_asks_for_what_is_missing_and_ends() {
+        let ids: Vec<String> = (0..1000).map(|n| format!("aud_{n}")).collect();
+        let ids: Vec<&str> = ids.iter().map(String::as_str).collect();
+        let (_, requests, result) = run(
+            "search --limit 1500",
+            vec![page(&ids, Some("t1")), page(&["last"], None)],
+        );
+        assert_eq!(result, Ok(()));
+        assert_eq!(
+            requests,
+            [
+                "GET audit?page_size=1000",
+                "GET audit?page_size=500&page_token=t1"
+            ]
+        );
+
+        // An empty page that does not move on.
+        let stuck = vec![page(&[], Some("t1")), page(&[], Some("t1"))];
+        let (_, requests, result) = run("search", stuck);
+        assert_eq!((requests.len(), result), (2, Ok(())));
+
+        // Empty pages that always move on.
+        let endless = (0..MAX_PAGES)
+            .map(|n| page(&[], Some(&format!("t{n}"))))
+            .collect();
+        let (out, requests, result) = run("search", endless);
+        assert_eq!((requests.len(), result), (MAX_PAGES, Ok(())));
+        assert!(out.contains("there are more"), "{out}");
+    }
+
+    #[test]
     fn a_time_that_is_none_is_usage() {
-        for words in ["search --since yesterday", "search --until 99999d"] {
+        for words in [
+            "search --since yesterday",
+            "search --until 99999d",
+            "search --since 1969-12-31T23:00:00Z",
+        ] {
             let (_, requests, result) = run(words, Vec::new());
             assert_eq!(result, Err(api::EXIT_USAGE), "{words}");
             assert!(requests.is_empty());

@@ -12,7 +12,7 @@ use crate::sql::{answer, idempotency_key, read, segment, workspace_id};
 use crate::token_store::StoreEnv;
 
 /// The most pages of one list the client reads.
-const MAX_PAGES: usize = 100;
+pub(crate) const MAX_PAGES: usize = 100;
 
 /// A platform and the token to use on it.
 pub(crate) struct Routes {

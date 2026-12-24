@@ -419,7 +419,12 @@ fn ended(op: &Value) -> bool {
 
 /// Why `what` did not succeed.
 fn why(what: &str, state: &str, id: &str, op: &Value) -> String {
-    let mut line = format!("{what} {state} (operation {id})");
+    let how = if state == "cancelled" {
+        "was cancelled"
+    } else {
+        state
+    };
+    let mut line = format!("{what} {how} (operation {id})");
     if let Some(e) = op.get("error").filter(|e| e.is_object()) {
         for key in ["class", "message"] {
             if e.get(key).is_some_and(Value::is_string) {
@@ -427,8 +432,6 @@ fn why(what: &str, state: &str, id: &str, op: &Value) -> String {
                 line.push_str(&text(e, key));
             }
         }
-    } else if state == "cancelled" {
-        line.push_str(": another action on the compute replaced it");
     }
     line
 }
@@ -502,8 +505,11 @@ fn gib(bytes: u64) -> String {
     }
 }
 
-/// When `c` stops for lack of work.
+/// When `c` stops for lack of work. A batch compute has no such time: it stops after its run.
 fn idle_text(c: &Value) -> String {
+    if c.get("idle_timeout").is_none_or(Value::is_null) && text(c, "profile") == "batch" {
+        return "after its run".to_owned();
+    }
     c.get("idle_timeout")
         .and_then(Value::as_u64)
         .map_or_else(|| "never".to_owned(), short)
@@ -636,14 +642,19 @@ mod tests {
     fn list_and_show() {
         let mut always_on = etl("stopped");
         always_on["idle_timeout"] = Value::Null;
+        always_on["profile"] = json!("sql");
+        let mut batch = etl("stopped");
+        batch["idle_timeout"] = Value::Null;
         let did = run(
             "list",
-            vec![ok(&json!({"items": [etl("running"), always_on]}))],
+            vec![ok(&json!({"items": [etl("running"), always_on, batch]}))],
         );
         assert_eq!(did.result, Ok(()));
         assert_eq!(lines(&did), ["GET computes?page_size=1000"]);
         assert!(
-            did.out.contains("15m") && did.out.contains("never"),
+            ["15m", "never", "after its run"]
+                .iter()
+                .all(|idle| did.out.contains(idle)),
             "{}",
             did.out
         );
@@ -742,7 +753,7 @@ mod tests {
             "",
             vec![
                 accepted("pending"),
-                ok(&op("running")),
+                ok(&op("a state of a later version")),
                 ok(&op("succeeded")),
             ],
         );
@@ -782,6 +793,8 @@ mod tests {
             assert_eq!(lines(&did), [format!("POST computes/etl:{verb}")]);
             assert_eq!(did.out, format!("{verb} etl: pending (op_1)\n"));
         }
+        let both = ["compute", "start", "etl", "--no-wait", "--timeout", "5m"];
+        assert!(Cli::try_parse_from(both).is_err());
     }
 
     #[test]
@@ -797,9 +810,13 @@ mod tests {
             ))
         );
         let did = run("stop etl", vec![accepted("pending"), ok(&op("cancelled"))]);
-        let (code, message) = did.result.unwrap_err();
-        assert_eq!(code, api::EXIT_FAILED);
-        assert!(message.contains("replaced"), "{message}");
+        assert_eq!(
+            did.result,
+            Err((
+                api::EXIT_FAILED,
+                "stop etl was cancelled (operation op_1)".to_owned()
+            ))
+        );
 
         let did = run("start etl --timeout 0s", vec![accepted("pending")]);
         let (code, message) = did.result.unwrap_err();
@@ -808,6 +825,27 @@ mod tests {
             message.contains("after 0s") && message.contains("op_1"),
             "{message}"
         );
+    }
+
+    #[test]
+    fn each_action_has_its_own_idempotency_key() {
+        let dir = tempfile::tempdir().unwrap();
+        let fake = Fake::start(vec![accepted("pending"), accepted("pending")]);
+        let env = signed_in(dir.path(), &fake.url());
+        for _ in 0..2 {
+            let args = Cli::parse_from(["compute", "start", "etl", "--no-wait"]).args;
+            let mut confirm = Confirm {
+                terminal: false,
+                input: &mut std::io::empty(),
+            };
+            compute(&args, Some(WS), &env, &mut confirm, &mut Vec::new()).unwrap();
+        }
+        let sent = fake.requests();
+        let [first, second] = sent.as_slice() else {
+            panic!("{sent:?}");
+        };
+        assert!(first.idempotency_key.is_some());
+        assert_ne!(first.idempotency_key, second.idempotency_key);
     }
 
     #[test]
