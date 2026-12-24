@@ -6,7 +6,7 @@ use std::io::Write;
 use serde_json::{Value, json};
 
 use crate::api::{self, PlatformError};
-use crate::session::{Session, principal, table, text};
+use crate::routes::{Routes, principal, table, text};
 use crate::sql::segment;
 use crate::token_store::StoreEnv;
 
@@ -138,7 +138,7 @@ pub(crate) fn agent(
     out: &mut dyn Write,
     err: &mut dyn Write,
 ) -> Result<(), PlatformError> {
-    let s = Session::open(args.profile.as_deref(), env)?;
+    let s = Routes::open(args.profile.as_deref(), env)?;
     match &args.command {
         AgentCommand::Create {
             name,
@@ -252,7 +252,7 @@ fn done(out: &mut dyn Write, json_output: bool, what: &str, id: &str) {
 }
 
 /// The `AgentOwner` for `--owner`.
-fn owner_of(s: &Session, owner: &str) -> Result<Value, PlatformError> {
+fn owner_of(s: &Routes, owner: &str) -> Result<Value, PlatformError> {
     if owner == "me" {
         return Ok(json!({"kind": "person", "id": s.me()?}));
     }
@@ -270,7 +270,7 @@ fn owner_of(s: &Session, owner: &str) -> Result<Value, PlatformError> {
 }
 
 /// The agent named or identified by `agent`.
-fn find(s: &Session, agent: &str) -> Result<Value, PlatformError> {
+fn find(s: &Routes, agent: &str) -> Result<Value, PlatformError> {
     if agent.starts_with("sp_") {
         return s.get(&format!("{AGENTS}/{}", segment(agent)));
     }
@@ -286,7 +286,7 @@ fn find(s: &Session, agent: &str) -> Result<Value, PlatformError> {
 }
 
 /// The id of `agent`.
-fn id_of(s: &Session, agent: &str) -> Result<String, PlatformError> {
+fn id_of(s: &Routes, agent: &str) -> Result<String, PlatformError> {
     if agent.starts_with("sp_") {
         return Ok(agent.to_owned());
     }
@@ -335,7 +335,7 @@ fn credential_rows(all: &[Value]) -> Vec<Vec<String>> {
 const CREDENTIAL_HEADER: [&str; 5] = ["ID", "CLIENT ID", "CREATED", "EXPIRES", "LAST USED"];
 
 fn credential(
-    s: &Session,
+    s: &Routes,
     command: &CredentialCommand,
     json_output: bool,
     out: &mut dyn Write,
@@ -386,7 +386,7 @@ fn credential(
 /// The agent, the workspaces that admit it and its credentials. Grants and roles have no route that lists
 /// them by agent, so the output says where to see them.
 fn review(
-    s: &Session,
+    s: &Routes,
     agent: &str,
     json_output: bool,
     out: &mut dyn Write,

@@ -7,7 +7,7 @@ use std::time::SystemTime;
 use serde_json::{Value, json};
 
 use crate::api::{self, PlatformError};
-use crate::session::{Session, principal, table, text};
+use crate::routes::{Routes, principal, table, text};
 use crate::sql::segment;
 use crate::token_store::StoreEnv;
 
@@ -113,7 +113,7 @@ pub(crate) fn approvals(
                 "name a workspace with --workspace or KRISHIV_WORKSPACE".to_owned(),
             )
         })?;
-    let s = Session::open(args.profile.as_deref(), env)?;
+    let s = Routes::open(args.profile.as_deref(), env)?;
     let base = format!("/api/v1/w/{}/proposals", segment(&s.workspace(name)?));
     let one = |id: &str| format!("{base}/{}", segment(id));
     let open = ApprovalsCommand::List { state: State::Open };
