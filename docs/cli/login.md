@@ -8,9 +8,9 @@
 krishiv login https://platform.example.com
 ```
 
-The command prints a link and a code. Open the link in a browser, check that the console shows the same code, and
-approve the request (it appears as `krishiv CLI on <machine>`). The command waits until you approve, deny or the code
-expires.
+The command prints a link and a code. Open the link in a browser and approve the request (it appears as
+`krishiv CLI on <machine>`). If the link already carries the code, check that the console shows the same one;
+otherwise the command asks you to enter the code on that page. It waits until you approve, deny or the code expires.
 
 The address is `https://host[:port]`; a bare host means https. `http://` is accepted only for this machine:
 
@@ -37,7 +37,8 @@ krishiv logout
 ```
 
 This revokes the token on the platform and then removes it from the file. If the platform cannot be reached, you stay
-signed in and the command exits with 1; run it again later.
+signed in and the command exits with 1; run it again later. If the command says the platform cannot revoke the token or
+refused to, the token is removed from the file but may still be valid: end it on the console's token page.
 
 ## More than one platform
 
@@ -48,11 +49,15 @@ krishiv login https://platform.example.com -p work
 krishiv whoami -p work
 ```
 
+`KRISHIV_TOKEN` (see [Use in CI](#use-in-ci)) takes precedence over every profile. Unset it to use the stored sign-in
+of a profile.
+
 ## Where the token is kept
 
-In `~/.krishiv/credentials.json`, or the file `KRISHIV_CREDENTIALS` names. On Linux and macOS the file has mode 0600
-in a 0700 folder, and the command refuses a file that other users can read. On Windows it has only the protection of
-your profile folder. This build keeps tokens only in a file.
+In `~/.krishiv/credentials.json`, or the file `KRISHIV_CREDENTIALS` names. On Linux and macOS the file has mode 0600,
+and the command refuses a file that other users can read. A folder the command creates for it has mode 0700; an
+existing folder keeps its mode. On Windows the file has only the protection of the folder it is in. If you move the
+file, choose a folder that only you can access. This build keeps tokens only in a file.
 
 ## Use in CI
 
@@ -65,7 +70,7 @@ export KRISHIV_TOKEN="$PLATFORM_TOKEN"
 krishiv whoami
 ```
 
-Set both: `KRISHIV_TOKEN` without `KRISHIV_HOST` is an error. `logout` does not remove the variable.
+Set both: `KRISHIV_TOKEN` without `KRISHIV_HOST` is an error. `logout` does not remove the variable or revoke that token.
 
 To store a token in a profile instead, pipe it in (the first line of standard input):
 
@@ -80,12 +85,12 @@ krishiv login https://platform.example.com --token-stdin < token.txt
 | 0 | done |
 | 1 | failed |
 | 2 | wrong usage |
-| 3 | not run: a rate limit or quota, or the platform is not ready |
+| 3 | not run: a rate limit or quota, or a compute that is not ready |
 | 4 | not signed in, or denied |
 | 5 | not found |
 | 6 | conflict |
 
-If `login` says the platform is not set up yet, run `krishiv platform init` on its machine
+If `login` says the platform is not set up yet (exit code 1), run `krishiv platform init` on its machine
 ([setup](platform-setup.md)).
 
 ## Next steps
