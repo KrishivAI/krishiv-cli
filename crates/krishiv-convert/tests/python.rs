@@ -865,6 +865,57 @@ fn the_values_in_a_text_decide_what_it_reads() {
         ),
         ("S = 'a'\nexec(code)", "spark.sql(f'SELECT * FROM {S}')"),
         ("", "spark.sql('SELECT * FROM {t}'.format(**options))"),
+        // Escapes are read as Python reads them.
+        ("", r"spark.sql('SELECT * FROM STR\x45AM(events)')"),
+        ("", r"spark.sql('SELECT * FROM STR\u0045AM(events)')"),
+        ("", r"spark.sql('SELECT * FROM STR\U00000045AM(events)')"),
+        ("", r"spark.sql('SELECT * FROM STR\105AM(events)')"),
+        (
+            "",
+            r"spark.sql('SELECT * FROM STR\N{LATIN CAPITAL LETTER E}AM(events)')",
+        ),
+        ("", r"spark.sql(f'SELECT * FROM STR\x45AM(events)')"),
+        // A whole query that the file does not show, also when the text is not in the call itself.
+        (
+            "from helpers import query\nQ = '{}'.format(query)",
+            "spark.sql(Q)",
+        ),
+        ("from helpers import query\nQ = f'{query}'", "spark.sql(Q)"),
+        (
+            "from helpers import query\nQ: str = f'{query}'",
+            "spark.sql(Q)",
+        ),
+        (
+            "from helpers import query\nQ, R = f'{query}', 1",
+            "spark.sql(Q)",
+        ),
+        (
+            "from helpers import query\nQ = ''\nQ += f'{query}'",
+            "spark.sql(Q)",
+        ),
+        (
+            "from helpers import query",
+            "spark.sql(('{}'.format(query)))",
+        ),
+        ("from helpers import query", "spark.sql((f'{query}'))"),
+        (
+            "from helpers import query\nfrom textwrap import dedent\nQ = dedent(f'{query}')",
+            "spark.sql(Q)",
+        ),
+        (
+            "from helpers import query\nQ = str(f'{query}')",
+            "spark.sql(Q)",
+        ),
+        (
+            "from helpers import query\ndef run(q):\n    return spark.sql(q)",
+            "run(f'{query} LIMIT 5')",
+        ),
+        (
+            "",
+            r"spark.sql(f'SELECT * FROM STR\N{LATIN CAPITAL LETTER E}AM(events)')",
+        ),
+        ("", "spark.sql('SELECT * FROM STR\\\nEAM(events)')"),
+        ("", r"spark.sql('SELECT \'é\' FROM STR\x45AM(events)')"),
     ] {
         assert!(!is_batch(before, value), "{before}: {value}");
     }
@@ -885,9 +936,97 @@ fn a_text_whose_values_are_shown_or_name_a_part_is_a_batch() {
         ("", "spark.sql('SELECT * ' + 'FROM events')"),
         ("", "spark.read.table('a').withColumn('b', lit('stream'))"),
         ("", "spark.read.table(f'{catalog}.stream')"),
+        (
+            "",
+            r"spark.sql(r'SELECT * FROM a WHERE b = \'STR\x45AM(c)\'')",
+        ),
+        ("", r"spark.sql('SELECT * FROM \x65vents')"),
+        ("from helpers import t", "spark.read.table(f'{t}')"),
+        ("read_stream = spark.read.table('b')", "read_stream"),
+        ("readStream = spark.read.table('b')", "readStream"),
+        // An escaped backslash starts no escape, and an unknown one stays.
+        ("", r"spark.sql('SELECT \'STR\\x45AM(b)\' FROM events')"),
+        (
+            "",
+            r"spark.sql('SELECT \'\d\x4\u12\U00110000\8\777é\' FROM events')",
+        ),
+        ("", r"spark.sql(f'SELECT \'\N{BULLET}\' FROM events')"),
+        // These texts are no queries.
+        (
+            "from helpers import n",
+            "spark.table('b').withColumn('c', lit(f'{n} rows'))",
+        ),
+        (
+            "from helpers import n",
+            "spark.table('b').select([f'{c}' for c in n])",
+        ),
     ] {
         assert!(is_batch(before, value), "{before}: {value}");
     }
+}
+
+#[test]
+fn a_text_that_no_query_is_made_of_decides_nothing() {
+    for line in [
+        "print(f'{n} rows')",
+        "emit(f'{n} rows')",
+        "assert True, f'{n} rows'",
+        "names = [f'{n}' for c in (1, 2)]",
+        "options = {'comment': f'{n} table'}",
+    ] {
+        let python = format!(
+            "import dlt\nfrom helpers import n\ndef emit(a):\n    print(a)\n@dlt.table\ndef output():\n    {line}\n    return spark.read.table('b')\n"
+        );
+        assert!(
+            text(&python).contains("\n@dp.materialized_view\n"),
+            "{python}"
+        );
+    }
+}
+
+#[test]
+fn a_stream_reader_under_another_name_is_no_batch() {
+    for (before, value) in [
+        (
+            "from dlt import read_stream\nload = read_stream",
+            "load('b')",
+        ),
+        ("from dlt import read_stream as rs\nload = rs", "load('b')"),
+        ("from dlt import *\nload = read_stream", "load('b')"),
+        ("from dlt import read_stream", "call(read_stream, 'b')"),
+        ("", "reader.read_stream('b')"),
+        ("", "spark.readStream.table('b')"),
+        (
+            "class Session:\n    def readStream(self):\n        return spark.read",
+            "session.readStream().table('b')",
+        ),
+        (
+            "setattr(DataFrame, name, load)",
+            "spark.readStream.table('b')",
+        ),
+    ] {
+        assert!(!is_batch(before, value), "{before}: {value}");
+    }
+}
+
+#[test]
+fn a_stream_reader_of_a_star_import_is_a_stream() {
+    for (before, stream) in [
+        ("from dlt import *", true),
+        ("from dlt import *\nfrom helpers import *", false),
+        (
+            "from dlt import *\ndef read_stream(a):\n    return spark.read.table(a)",
+            false,
+        ),
+    ] {
+        let python = format!(
+            "import dlt\n{before}\n@dlt.table\ndef output():\n    return read_stream('b')\n"
+        );
+        assert_eq!(text(&python).contains("\n@dp.table\n"), stream, "{python}");
+    }
+    // The parameter of the function around this one hides the import.
+    let python = "import dlt\nfrom dlt import *\ndef make(read_stream):\n    @dlt.table\n    def output():\n        return read_stream('b')\n";
+    assert!(!text(python).contains("@dp.table"), "{python}");
 }
 
 #[test]

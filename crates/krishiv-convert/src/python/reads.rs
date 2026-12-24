@@ -161,7 +161,7 @@ pub(super) struct Names {
     patched: bool,
     /// Whether `globals()` or `exec(...)` may give any variable of the file, an import or a built-in name another value.
     computed: bool,
-    /// Imported names, and whether they come from one of [`MODULES`].
+    /// Imported names, and whether they come from one of [`MODULES`] and read no stream when they are given on.
     imported: BTreeMap<String, bool>,
     /// Whether a name that is not found comes from one of [`MODULES`], imported with `*`.
     star: bool,
@@ -187,6 +187,15 @@ impl Names {
     /// Whether the file may give objects something else under this name.
     fn may_be_set(&self, name: &str) -> bool {
         self.patched || self.attached.contains(name)
+    }
+
+    /// Whether a call of this name, or of a method with it, may be one of a function of the file.
+    pub(super) fn may_be_called(&self, name: &str, method: bool) -> bool {
+        if method {
+            self.methods.contains(name)
+        } else {
+            self.bodies.contains_key(name)
+        }
     }
 
     /// The values that the file gives this variable outside functions.
@@ -754,7 +763,29 @@ impl File<'_> {
                     self.text_reads(i, body, names, uses, seen, &mut literals)
                 }
                 (_, Some(Kind::Name)) => match self.word(i) {
-                    "readStream" | "read_stream" => Reads::Stream,
+                    // The attribute of a session, unless the file has one of its own. A bare name is a variable.
+                    "readStream" | "read_stream" if self.after_dot(i) => {
+                        let name = self.word(i);
+                        let own = names.may_be_set(name) || names.methods.contains(name);
+                        if own || name == "read_stream" {
+                            Reads::Unsure
+                        } else {
+                            Reads::Stream
+                        }
+                    }
+                    // A call of the function that `from dlt import *` gives.
+                    "read_stream"
+                        if self.symbol(i + 1, b'(')
+                            && names.star
+                            && names.is_plain_variable("read_stream")
+                            && !names.is_defined("read_stream")
+                            && self.local(body, "read_stream") == Local::No
+                            && self
+                                .around(body, names)
+                                .all(|b| self.local(b, "read_stream") == Local::No) =>
+                    {
+                        Reads::Stream
+                    }
                     "read" | "table" | "sql" | "createDataFrame" | "range" if self.after_dot(i) => {
                         if names.may_be_set(self.word(i)) {
                             Reads::Unsure
@@ -951,7 +982,9 @@ impl File<'_> {
             None => match (value, import) {
                 (Some(values), None) if !names.changed.contains(name) => values,
                 (None, Some(true)) => return Reads::Nothing,
-                (None, None) if names.star && !names.changed.contains(name) => {
+                (None, None)
+                    if names.star && name != "read_stream" && !names.changed.contains(name) =>
+                {
                     return Reads::Nothing;
                 }
                 _ => return Reads::Unsure,
@@ -1022,7 +1055,8 @@ fn imported(words: &[&str], names: &mut BTreeMap<String, bool>) -> Option<bool> 
             }
             for item in list.split(|w| matches!(*w, "," | "(" | ")")) {
                 if let Some(local) = item.last() {
-                    add(local, known);
+                    // Its calls are found by themselves. Elsewhere it may be called under another name.
+                    add(local, known && item.first() != Some(&"read_stream"));
                 }
             }
         }

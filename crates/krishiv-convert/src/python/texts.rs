@@ -45,6 +45,16 @@ enum Place {
     Other,
 }
 
+/// Whether a text is a query.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Query {
+    /// `spark.sql("a")`.
+    Yes,
+    /// `a = "b"` and `return "b"`: what the text is used for is not known here.
+    Maybe,
+    No,
+}
+
 impl File<'_> {
     /// What the text that starts at `at` reads as a query. Its literals are added to `literals`.
     pub(super) fn text_reads(
@@ -69,13 +79,10 @@ impl File<'_> {
             Some(false) => Reads::Nothing,
             None => Reads::Unsure,
         };
-        let queried = at > 2
-            && self.symbol(at - 1, b'(')
-            && self.word(at - 2) == "sql"
-            && self.after_dot(at - 2);
+        let query = self.query(at, names);
         for (i, piece) in pieces.iter().enumerate() {
             let Piece::Code(code) = piece else { continue };
-            let shown = match place(pieces, i, queried) {
+            let shown = match place(pieces, i, query) {
                 Place::Source => self.is_harmless(code, body, names, &mut Vec::new(), 0),
                 Place::Word => false,
                 Place::Other => true,
@@ -86,6 +93,41 @@ impl File<'_> {
                 Reads::Unsure
             };
             found = found.max(here);
+        }
+        found
+    }
+
+    /// Whether the text at `at` is a query, by the calls around it.
+    fn query(&self, at: usize, names: &Names) -> Query {
+        let line = self.lines.partition_point(|l| l.tokens.end <= at);
+        let tokens = self.lines.get(line).map_or(at..at, |l| l.tokens.clone());
+        let start = tokens.start;
+        let kept = self.word(start) == "return" || !self.targets(&tokens).0.is_empty();
+        let mut found = if kept { Query::Maybe } else { Query::No };
+        // The brackets that are closed again before the text.
+        let mut closed = 0_usize;
+        for i in (start..at).rev() {
+            match self.tokens.get(i).map(|t| &t.kind) {
+                Some(Kind::Symbol(b')' | b']' | b'}')) => closed += 1,
+                Some(Kind::Symbol(b'(' | b'[' | b'{')) if closed > 0 => closed -= 1,
+                Some(Kind::Symbol(b'(' | b'[')) if i > start && self.is_name(i - 1) => {
+                    let called = self.word(i - 1);
+                    let method = self.after_dot(i - 1);
+                    if called == "sql" && method && self.symbol(i, b'(') {
+                        return Query::Yes;
+                    }
+                    // These give the text on, or are functions of the file that may read it.
+                    let passed = matches!(called, "dedent" | "str")
+                        || KEYWORDS.contains(&called)
+                        || names.may_be_called(called, method);
+                    if !passed {
+                        found = Query::No;
+                    }
+                }
+                // A list or a dictionary is no query.
+                Some(Kind::Symbol(b'[' | b'{')) => found = Query::No,
+                _ => {}
+            }
         }
         found
     }
@@ -237,7 +279,7 @@ impl File<'_> {
                 if prefix.contains(['f', 't']) {
                     pieces.extend(formatted(text, prefix.contains('r')));
                 } else {
-                    pieces.push(Piece::Text(decoded(text, prefix.contains('r'))));
+                    pieces.extend(plain(text, prefix.contains('r')));
                 }
                 literals.push(i);
                 i += 1;
@@ -364,13 +406,14 @@ fn filled(pieces: &[Piece], other: Option<(usize, &str)>) -> String {
 }
 
 /// Whether a stream may stand where the value `at` is put into the text.
-fn place(pieces: &[Piece], at: usize, queried: bool) -> Place {
+fn place(pieces: &[Piece], at: usize, query: Query) -> Place {
     let before = filled(pieces.get(..at).unwrap_or_default(), None);
     let after = filled(pieces.get(at + 1..).unwrap_or_default(), None);
     let goes_on = after.starts_with(|c: char| c == '.' || c == '_' || c.is_alphanumeric());
     if before.trim().is_empty() {
         // The value may be a whole query: `spark.sql(f"{a} LIMIT 5")`.
-        return if queried && !goes_on {
+        let ends = after.is_empty() || after.starts_with(|c: char| c == ';' || c.is_whitespace());
+        return if (query == Query::Yes && !goes_on) || (query == Query::Maybe && ends) {
             Place::Source
         } else {
             Place::Other
@@ -412,42 +455,132 @@ fn place(pieces: &[Piece], at: usize, queried: bool) -> Place {
     Place::Other
 }
 
-/// The value of a literal. Only the escapes that matter in a query are read; the others stay as they are.
+/// The parts of a text that is no f-string. The character of a `\N{...}` is not looked up, so nothing explains it.
+fn plain(text: &str, raw: bool) -> Vec<Piece> {
+    let mut pieces = Vec::new();
+    let mut from = 0;
+    let mut i = 0;
+    while let Some(at) = text.get(i..).and_then(|t| t.find('\\')).map(|at| i + at) {
+        let escape = text.get(at + 1..).unwrap_or_default();
+        let end = escape.starts_with("N{").then(|| escape.find('}')).flatten();
+        i = if let Some(end) = end.filter(|_| !raw) {
+            pieces.push(Piece::Text(decoded(
+                text.get(from..at).unwrap_or_default(),
+                raw,
+            )));
+            pieces.push(Piece::Code(UNKNOWN.to_owned()));
+            from = at + end + 2;
+            from
+        } else {
+            at + 1 + escape.chars().next().map_or(0, char::len_utf8)
+        };
+    }
+    pieces.push(Piece::Text(decoded(
+        text.get(from..).unwrap_or_default(),
+        raw,
+    )));
+    pieces
+}
+
+/// The value of a literal without a `\N{...}`. An escape that Python does not know stays as it is.
 fn decoded(text: &str, raw: bool) -> String {
-    if raw || !text.contains('\\') {
+    if raw {
         return text.to_owned();
     }
     let mut all = String::new();
-    let mut chars = text.chars().peekable();
-    while let Some(c) = chars.next() {
-        if c != '\\' {
-            all.push(c);
-            continue;
-        }
-        match chars.next() {
-            Some('n' | 't' | 'r') => all.push(' '),
+    let mut rest = text;
+    while let Some((before, escape)) = rest.split_once('\\') {
+        all.push_str(before);
+        let mut after = escape.chars();
+        let known = match after.next() {
+            Some('n') => Some('\n'),
+            Some('t') => Some('\t'),
+            Some('r') => Some('\r'),
+            Some('a') => Some('\u{7}'),
+            Some('b') => Some('\u{8}'),
+            Some('f') => Some('\u{c}'),
+            Some('v') => Some('\u{b}'),
+            Some(quote @ ('\'' | '"' | '\\')) => Some(quote),
             // A backslash at the end of a line joins the lines.
-            Some('\n') => {}
-            Some('\r') if chars.peek() == Some(&'\n') => {
-                chars.next();
+            Some('\n') => {
+                rest = after.as_str();
+                continue;
             }
-            Some(quote @ ('\'' | '"' | '\\')) => all.push(quote),
-            Some(other) => all.extend(['\\', other]),
-            None => all.push('\\'),
+            Some('\r') => {
+                rest = after.as_str();
+                rest = rest.strip_prefix('\n').unwrap_or(rest);
+                continue;
+            }
+            _ => None,
+        };
+        if let Some(c) = known {
+            all.push(c);
+            rest = after.as_str();
+        } else if let Some((c, length)) = coded(escape) {
+            all.push(c);
+            rest = escape.get(length..).unwrap_or_default();
+        } else {
+            all.push('\\');
+            rest = escape;
         }
     }
+    all.push_str(rest);
     all
+}
+
+/// The character that `x45`, `u0045`, `U00000045` or `105` after a backslash stands for, and the length of that code.
+fn coded(escape: &str) -> Option<(char, usize)> {
+    let (skipped, length, radix) = match escape.as_bytes().first()? {
+        b'x' => (1, 2, 16),
+        b'u' => (1, 4, 16),
+        b'U' => (1, 8, 16),
+        _ => (
+            0,
+            escape
+                .bytes()
+                .take(3)
+                .take_while(|b| (b'0'..=b'7').contains(b))
+                .count(),
+            8,
+        ),
+    };
+    let digits = escape.get(skipped..skipped + length)?;
+    if !digits.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    let code = u32::from_str_radix(digits, radix).ok()?;
+    Some((char::from_u32(code)?, skipped + length))
 }
 
 /// The parts of the text of an f-string.
 fn formatted(text: &str, raw: bool) -> Vec<Piece> {
-    fields(text)
-        .into_iter()
-        .map(|piece| match piece {
-            Piece::Text(text) => Piece::Text(decoded(&text, raw)),
+    let mut pieces = Vec::new();
+    for piece in fields(text) {
+        let named = match (&piece, pieces.last_mut()) {
+            // `\N{...}` is a character, not a value.
+            (Piece::Code(_), Some(Piece::Text(before))) if !raw && names_character(before) => {
+                before.truncate(before.len() - 2);
+                true
+            }
+            _ => false,
+        };
+        pieces.push(match piece {
+            Piece::Code(_) if named => Piece::Code(UNKNOWN.to_owned()),
             Piece::Code(code) => Piece::Code(expression(&code).to_owned()),
-        })
-        .collect()
+            text @ Piece::Text(_) => text,
+        });
+    }
+    let decode = |piece| match piece {
+        Piece::Text(text) => Piece::Text(decoded(&text, raw)),
+        code @ Piece::Code(_) => code,
+    };
+    pieces.into_iter().map(decode).collect()
+}
+
+/// Whether the text ends with the `\N` of a `\N{...}`, and its backslash is no escaped one.
+fn names_character(text: &str) -> bool {
+    text.strip_suffix('N')
+        .is_some_and(|t| (t.len() - t.trim_end_matches('\\').len()) % 2 == 1)
 }
 
 /// Splits a text at its `{...}`. `{{` and `}}` stand for the brackets themselves.
