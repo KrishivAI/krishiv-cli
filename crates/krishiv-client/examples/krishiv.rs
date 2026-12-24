@@ -5,8 +5,8 @@
 
 use clap::{Parser, Subcommand};
 use krishiv_client::commands::{
-    LoginArgs, LogoutArgs, PlatformArgs, SqlArgs, WhoamiArgs, run_login, run_logout, run_platform,
-    run_sql, run_whoami,
+    ApiArgs, LoginArgs, LogoutArgs, PlatformArgs, SqlArgs, WhoamiArgs, run_api, run_login,
+    run_logout, run_platform, run_sql, run_whoami,
 };
 
 /// The Krishiv command line (example build).
@@ -29,6 +29,8 @@ enum Command {
     Sql(SqlArgs),
     /// Manage a platform installed on this machine.
     Platform(PlatformArgs),
+    /// Call the platform's API directly.
+    Api(ApiArgs),
 }
 
 fn main() {
@@ -39,6 +41,7 @@ fn main() {
         Command::Logout(args) => run_logout(args),
         Command::Sql(args) => run_sql(args),
         Command::Platform(args) => run_platform(args),
+        Command::Api(args) => run_api(args),
     };
     std::process::exit(code);
 }
