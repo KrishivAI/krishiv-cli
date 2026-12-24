@@ -158,7 +158,7 @@ pub(crate) fn approvals(
                 ));
             }
             let p = s.get(&one(id))?;
-            waiting(&p, &api::rfc3339_after(SystemTime::now(), 0))?;
+            waiting(&p, &api::rfc3339_precise(SystemTime::now()))?;
             if !*yes {
                 show(out, &p);
                 // What the person has not seen is not accepted from a prompt.
@@ -207,7 +207,7 @@ fn waiting(p: &Value, now: &str) -> Result<(), PlatformError> {
             text(p, "id")
         )));
     }
-    // To the second. A time that cannot be read is left to the platform, which decides.
+    // A time that cannot be read is left to the platform, which decides.
     let expires = text(p, "expires_at");
     if api::epoch_of(&expires)
         .zip(api::epoch_of(now))
@@ -406,6 +406,9 @@ mod tests {
         p["expires_at"] = json!("2027-01-01T11:00:00-01:00");
         assert!(waiting(&p, "2027-01-01T11:30:00Z").is_ok());
         assert!(waiting(&p, "2027-01-01T12:00:00Z").is_err());
+        p["expires_at"] = json!("2027-01-01T12:00:00.900Z");
+        assert!(waiting(&p, "2027-01-01T12:00:00.100000000Z").is_ok());
+        assert!(waiting(&p, "2027-01-01T12:00:00.900000000Z").is_err());
     }
 
     #[test]

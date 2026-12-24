@@ -353,7 +353,7 @@ pub(crate) fn rfc3339(epoch_seconds: u64) -> String {
 }
 
 /// The instant an RFC 3339 time names, in whole seconds since the Unix epoch; `None` when it is not one.
-pub(crate) fn epoch_of(time: &str) -> Option<i64> {
+pub(crate) fn epoch_of(time: &str) -> Option<(i64, u32)> {
     let number = |from: usize, len: usize| -> Option<i64> {
         let digits = time.get(from..from + len)?;
         digits.bytes().all(|b| b.is_ascii_digit()).then_some(())?;
@@ -370,8 +370,15 @@ pub(crate) fn epoch_of(time: &str) -> Option<i64> {
     let (year, month, day) = (number(0, 4)?, number(5, 2)?, number(8, 2)?);
     let clock = number(11, 2)? * 3600 + number(14, 2)? * 60 + number(17, 2)?;
     let mut rest = time.get(19..)?;
+    let mut nanos = 0;
     if let Some(fraction) = rest.strip_prefix('.') {
         rest = fraction.trim_start_matches(|c: char| c.is_ascii_digit());
+        let digits = &fraction[..fraction.len() - rest.len()];
+        if digits.is_empty() {
+            return None;
+        }
+        // Digits past the ninth are below a nanosecond.
+        nanos = format!("{digits:0<9}").get(..9)?.parse().ok()?;
     }
     let offset = if rest.eq_ignore_ascii_case("z") {
         0
@@ -393,7 +400,16 @@ pub(crate) fn epoch_of(time: &str) -> Option<i64> {
     let yoe = year.rem_euclid(400);
     let doy = (153 * ((month + 9) % 12) + 2) / 5 + day - 1;
     let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
-    Some((era * 146_097 + doe - 719_468) * 86_400 + clock - offset)
+    let seconds = (era * 146_097 + doe - 719_468) * 86_400 + clock - offset;
+    Some((seconds, nanos))
+}
+
+/// `now` as RFC 3339 UTC with its fraction, to compare with a time the platform sent.
+pub(crate) fn rfc3339_precise(now: SystemTime) -> String {
+    let since = now.duration_since(UNIX_EPOCH).unwrap_or_default();
+    let whole = rfc3339(since.as_secs());
+    let whole = whole.trim_end_matches('Z');
+    format!("{whole}.{:09}Z", since.subsec_nanos())
 }
 
 /// Days since 1970-01-01 to (year, month, day); Howard Hinnant's `civil_from_days`.
@@ -417,21 +433,23 @@ mod tests {
     #[test]
     fn epoch_of_reads_offsets_and_fractions() {
         for seconds in [0, 951_782_400, 1_796_822_399] {
-            assert_eq!(epoch_of(&rfc3339(seconds)), i64::try_from(seconds).ok());
+            let want = i64::try_from(seconds).ok().map(|s| (s, 0));
+            assert_eq!(epoch_of(&rfc3339(seconds)), want);
         }
         let noon = epoch_of("2027-01-01T12:00:00Z");
-        for same in [
-            "2027-01-01T11:00:00-01:00",
-            "2027-01-01T13:30:00.25+01:30",
-            "2027-01-01t12:00:00.999999z",
-        ] {
-            assert_eq!(epoch_of(same), noon, "{same}");
-        }
+        assert_eq!(epoch_of("2027-01-01T11:00:00-01:00"), noon);
+        let later = noon.map(|(s, _)| (s, 250_000_000));
+        assert_eq!(epoch_of("2027-01-01T13:30:00.25+01:30"), later);
+        let fine = noon.map(|(s, _)| (s, 999_999_999));
+        assert_eq!(epoch_of("2027-01-01t12:00:00.9999999999z"), fine);
+        let now = UNIX_EPOCH + Duration::new(86_399, 5);
+        assert_eq!(rfc3339_precise(now), "1970-01-01T23:59:59.000000005Z");
         for not in [
             "",
             "tomorrow",
             "2027-01-01T12:00:00",
             "2027-01-01T12:00:00+0100",
+            "2027-01-01T12:00:00.Z",
         ] {
             assert_eq!(epoch_of(not), None, "{not}");
         }
