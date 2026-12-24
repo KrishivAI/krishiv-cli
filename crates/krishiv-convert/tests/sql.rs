@@ -340,3 +340,82 @@ fn a_name_with_a_parameter_is_read_whole() {
         "CREATE FLOW `${schema}_a` AS AUTO CDC INTO ${schema}.a FROM b KEYS (id) SEQUENCE BY ts;\nCREATE FLOW `${schema}_${my.b}` AS AUTO CDC INTO ${schema}.${my.b} FROM b KEYS (id) SEQUENCE BY ts;"
     );
 }
+
+#[test]
+fn a_name_live_counts_only_in_its_query() {
+    for (old, new) in [
+        (
+            "SELECT LIVE.t.id FROM LIVE.t WHERE EXISTS (SELECT 1 FROM other AS live)",
+            "SELECT t.id FROM t WHERE EXISTS (SELECT 1 FROM other AS live)",
+        ),
+        // The query around it gives the name to the inner one.
+        (
+            "SELECT 1 FROM other AS live WHERE EXISTS (SELECT live.id)",
+            "SELECT 1 FROM other AS live WHERE EXISTS (SELECT live.id)",
+        ),
+    ] {
+        assert_eq!(
+            text(&format!("CREATE LIVE TABLE r AS {old};")),
+            format!("CREATE MATERIALIZED VIEW r AS {new};")
+        );
+    }
+}
+
+#[test]
+fn a_statement_that_is_not_supported_stays_as_it_is() {
+    for sql in [
+        "DELETE FROM LIVE.orders WHERE id = 1",
+        "INSERT INTO LIVE.orders SELECT * FROM LIVE.b",
+    ] {
+        assert_eq!(text(sql), sql);
+    }
+}
+
+#[test]
+fn a_check_has_the_names_without_their_quotes() {
+    let converted = convert_sql(
+        "a.sql",
+        "CREATE OR REFRESH STREAMING TABLE `a``b` (CONSTRAINT ```q``` EXPECT (id > 0)) AS SELECT * FROM STREAM(s)",
+    );
+    assert_eq!(
+        converted.checks,
+        [Check {
+            dataset: "a`b".into(),
+            name: "`q`".into(),
+            expr: "id > 0".into(),
+        }]
+    );
+}
+
+#[test]
+fn flows_of_different_targets_have_different_names() {
+    let flow =
+        |target: &str| format!("APPLY CHANGES INTO {target} FROM b KEYS (id) SEQUENCE BY c;");
+    let new = text(&format!(
+        "{}\n{}",
+        flow("sales.orders"),
+        flow("sales_orders")
+    ));
+    let names: Vec<_> = new
+        .lines()
+        .filter_map(|line| line.split_whitespace().nth(2))
+        .collect();
+    assert_eq!(names.len(), 2, "{new}");
+    assert_ne!(names[0], names[1], "{new}");
+}
+
+#[test]
+fn a_word_of_a_clause_may_be_a_name() {
+    for (from, by) in [
+        ("${columns}.events", "ts"),
+        ("a.columns", "ts"),
+        ("b", "columns"),
+    ] {
+        let rest = format!("FROM {from} KEYS (id) SEQUENCE BY {by}");
+        let new = text(&format!("APPLY CHANGES INTO a {rest};"));
+        assert!(
+            new.ends_with(&format!(" AS AUTO CDC INTO a {rest};")),
+            "{new}"
+        );
+    }
+}
