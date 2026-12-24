@@ -8,6 +8,9 @@ license.workspace = true
 repository.workspace = true
 homepage.workspace = true
 authors.workspace = true
+readme = "README.md"
+keywords = ["krishiv", "spark", "lakehouse", "deploy"]
+categories = ["development-tools"]
 # Draft: shapes only until the commands work end to end.
 publish = false
 
