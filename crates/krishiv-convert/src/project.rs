@@ -79,7 +79,8 @@ impl Project {
         let bundle = BUNDLE_FILES
             .iter()
             .map(|name| input.join(name))
-            .find(|path| path.is_file());
+            // Not `is_file`, which follows a link: that may lead out of the folder.
+            .find(|path| std::fs::symlink_metadata(path).is_ok_and(|m| m.is_file()));
         let (root, file) = if !is_dir {
             (
                 input.parent().unwrap_or(Path::new("")),
@@ -125,9 +126,13 @@ impl Project {
                     .file_name()
                     .map(|n| n.to_string_lossy().into_owned())
                     .unwrap_or_default();
-                let second = BUNDLE_FILES
-                    .iter()
-                    .find(|other| is_dir && **other != name && work.root.join(other).is_file());
+                // A link counts: it is not read either.
+                let second = BUNDLE_FILES.iter().find(|other| {
+                    is_dir
+                        && **other != name
+                        && std::fs::symlink_metadata(work.root.join(other))
+                            .is_ok_and(|m| !m.is_dir())
+                });
                 if let Some(second) = second {
                     let note = format!("not read, because `{name}` is there too: keep one of them");
                     let mut notes = Notes::new(second);

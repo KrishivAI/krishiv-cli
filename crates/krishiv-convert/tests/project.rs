@@ -379,6 +379,50 @@ fn nothing_outside_the_folder_is_read() {
     );
 }
 
+#[cfg(unix)]
+#[test]
+fn a_linked_bundle_is_not_read() {
+    let bundle = "bundle: {name: outside}\nresources: {pipelines: {secret: {libraries: [{file: {path: a.sql}}]}}}\n";
+    let own =
+        "bundle: {name: own}\nresources: {pipelines: {p: {libraries: [{file: {path: a.sql}}]}}}\n";
+    let dir = folder(&[("outside.yml", bundle), ("in/a.sql", TABLE)]);
+    let input = dir.path().join("in");
+    std::os::unix::fs::symlink(dir.path().join("outside.yml"), input.join("databricks.yml"))
+        .unwrap();
+    let unnamed = Options {
+        name: None,
+        ..options()
+    };
+
+    // The folder is one of plain source files then, and the link is in the report.
+    let project = Project::convert(&input, &unnamed).unwrap();
+    assert_eq!(project.name, "in");
+    assert!(project.files.values().all(|text| !text.contains("secret")));
+    let entries = &project.report.entries;
+    assert!(
+        entries
+            .iter()
+            .any(|e| e.file == "databricks.yml" && e.note.contains("a link is not followed"))
+    );
+
+    // The folder's own bundle is read, whichever name it has.
+    fs::write(input.join("databricks.yaml"), own).unwrap();
+    let project = Project::convert(&input, &unnamed).unwrap();
+    assert_eq!(project.name, "own");
+    assert_eq!(outcome(&project, "databricks.yml"), Outcome::NotTranslated);
+
+    // Nothing but the link: the error says why.
+    fs::remove_file(input.join("databricks.yaml")).unwrap();
+    fs::remove_file(input.join("a.sql")).unwrap();
+    let error = Project::convert(&input, &unnamed).unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("databricks.yml: a link is not followed"),
+        "{error}"
+    );
+}
+
 #[test]
 fn an_existing_file_is_kept() {
     let dir = folder(&[

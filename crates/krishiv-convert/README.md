@@ -57,7 +57,8 @@ folders, and a project that this converter wrote there are left out. A notebook 
 exported as a source file first.
 
 `--check` prints the report and writes nothing. The exit code is 0, 1 when the command failed or `--check` found
-something that does not carry over, and 2 for wrong use.
+something that does not carry over, and 2 for wrong use. With `--json` the report is one JSON object, and so is an
+error, on stderr.
 
 The project commands (`krishiv plan`, `krishiv deploy`) do not accept `pipeline/...` yet, so the result cannot be
 deployed with them today. A library path that starts with `../` is reported as not translated when a settings file is
