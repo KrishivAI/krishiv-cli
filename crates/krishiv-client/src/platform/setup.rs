@@ -11,7 +11,7 @@ use std::path::{Path, PathBuf};
 
 use aws_lc_rs::digest;
 
-use super::{Runner, shell_word, trusted};
+use super::{Runner, emit, shell_word, trusted};
 use crate::api::PlatformError;
 
 /// The platform release installed when `--version` is not given. Release preparation raises it.
@@ -154,18 +154,17 @@ pub(super) fn setup(
     }
     if print {
         let quoted: Vec<String> = options.iter().map(|w| shell_word(w)).collect();
-        let _ = writeln!(
-            out,
-            "# download {script_url} and check it against {sums_url}"
-        );
-        let _ = writeln!(out, "sh install.sh {}", quoted.join(" "));
+        let mut lines = vec![
+            format!("# download {script_url} and check it against {sums_url}"),
+            format!("sh install.sh {}", quoted.join(" ")),
+        ];
         if args.open {
-            let _ = writeln!(
-                out,
+            lines.push(format!(
                 "{} setup --open",
                 shell_word(&super::host_command(dir).display().to_string())
-            );
+            ));
         }
+        emit(out, &lines.join("\n"))?;
         return Ok(0);
     }
     if cfg!(windows) {
@@ -428,6 +427,32 @@ mod tests {
                  '/opt/k s/krishiv' setup --open\n"
             )
         );
+    }
+
+    #[test]
+    fn print_fails_when_the_lines_cannot_be_written_but_not_when_the_pipe_closed() {
+        struct Failing(std::io::ErrorKind);
+        impl Write for Failing {
+            fn write(&mut self, _: &[u8]) -> std::io::Result<usize> {
+                Err(self.0.into())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let print = |kind| {
+            let mut runner = |_: &Path, _: &[String], _: bool| Ok((0, String::new()));
+            setup(
+                &args(false),
+                Path::new("/x"),
+                true,
+                &mut runner,
+                &mut Failing(kind),
+            )
+        };
+        let e = print(std::io::ErrorKind::StorageFull).unwrap_err();
+        assert!(e.to_string().starts_with("cannot write the output"), "{e}");
+        assert_eq!(print(std::io::ErrorKind::BrokenPipe).unwrap(), 0);
     }
 
     #[test]

@@ -265,15 +265,25 @@ pub(crate) fn platform(
 /// after SIGINT or SIGTERM too.
 pub(crate) const EXIT_INTERRUPTED: i32 = 130;
 
-/// On Unix, refuses to run `host` unless the folder, the host command and (when it is a link) the file it
-/// points to and that file's folder each belong to this user or to root and are writable by no one else: a
-/// host command another user can replace would run their code as you. Elsewhere it checks nothing.
+/// On Unix, refuses to run `host` unless the installation folder, the folder `host` is in (`bin`), the host
+/// command and (when it is a link) the file it points to and that file's folder each belong to this user or to
+/// root and are writable by no one else, a linked folder judged by what it points to as well: a host command
+/// another user can replace would run their code as you. Elsewhere it checks nothing.
 fn trusted(dir: &Path, host: &Path) -> Result<(), PlatformError> {
     #[cfg(unix)]
     {
-        let target = std::fs::canonicalize(host)
-            .map_err(|e| PlatformError::Other(format!("cannot resolve {}: {e}", host.display())))?;
-        let mut paths = vec![dir.to_path_buf(), host.to_path_buf(), target.clone()];
+        let resolve = |path: &Path| {
+            std::fs::canonicalize(path).map_err(|e| {
+                PlatformError::Other(format!("cannot resolve {}: {e}", path.display()))
+            })
+        };
+        let target = resolve(host)?;
+        let mut paths = vec![dir.to_path_buf(), resolve(dir)?];
+        // Whoever can write the folder holding `host` can replace it after this check.
+        if let Some(parent) = host.parent() {
+            paths.extend([parent.to_path_buf(), resolve(parent)?]);
+        }
+        paths.extend([host.to_path_buf(), target.clone()]);
         if let Some(parent) = target.parent() {
             paths.push(parent.to_path_buf());
         }
@@ -664,6 +674,50 @@ mod tests {
         let (result, calls, _) = run_with(&args(PlatformCommand::Start), dir.path(), (0, ""));
         assert_eq!(result.unwrap(), 0);
         assert_eq!(calls[0].0, host);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_folder_others_can_write_on_the_way_to_the_host_command_stops_it() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+        let mode = |p: &Path, m: u32| {
+            std::fs::set_permissions(p, std::fs::Permissions::from_mode(m)).unwrap();
+        };
+        let start = |dir: &Path| run_with(&args(PlatformCommand::Start), dir, (0, ""));
+
+        // `bin/krishiv-host` links to a protected file elsewhere: whoever writes `bin` can repoint it.
+        let dir = install("compose");
+        let bin = dir.path().join("bin");
+        std::fs::create_dir(&bin).unwrap();
+        symlink(dir.path().join("krishiv"), bin.join("krishiv-host")).unwrap();
+        mode(&bin, 0o777);
+        let (result, calls, _) = start(dir.path());
+        let e = result.unwrap_err();
+        assert!(e.to_string().contains("writable by group or others"), "{e}");
+        assert!(calls.is_empty());
+        mode(&bin, 0o755);
+        assert_eq!(start(dir.path()).0.unwrap(), 0);
+
+        // `bin` is itself a link: the folder it points to is judged.
+        let other = tempfile::tempdir().unwrap();
+        let real = other.path().join("bin");
+        std::fs::rename(&bin, &real).unwrap();
+        symlink(&real, &bin).unwrap();
+        mode(&real, 0o770);
+        let (result, calls, _) = start(dir.path());
+        assert!(result.is_err());
+        assert!(calls.is_empty());
+        mode(&real, 0o755);
+        assert_eq!(start(dir.path()).0.unwrap(), 0);
+
+        // So is the folder a linked installation folder points to.
+        let link = other.path().join("install");
+        symlink(dir.path(), &link).unwrap();
+        assert_eq!(start(&link).0.unwrap(), 0);
+        mode(dir.path(), 0o770);
+        let (result, calls, _) = start(&link);
+        assert!(result.is_err());
+        assert!(calls.is_empty());
     }
 
     /// The real process path: a host command that is a shell script.
