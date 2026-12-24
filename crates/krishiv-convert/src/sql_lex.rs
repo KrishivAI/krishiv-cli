@@ -111,12 +111,14 @@ fn comment_end(bytes: &[u8], mut at: usize) -> Option<usize> {
     }
 }
 
-/// The end of a quoted run. `''` reads as two runs side by side, which is the same text for our purpose.
+/// The end of a quoted run. `''` reads as two runs side by side, which is the same text for our purpose. In a name,
+/// two backticks are one that belongs to it.
 fn quote_end(bytes: &[u8], start: usize, quote: u8) -> Option<usize> {
     let mut at = start + 1;
     loop {
         match *bytes.get(at)? {
             b'\\' if quote != b'`' => at += 2,
+            b'`' if quote == b'`' && bytes.get(at + 1) == Some(&b'`') => at += 2,
             b if b == quote => return Some(at + 1),
             _ => at += 1,
         }

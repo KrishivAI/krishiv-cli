@@ -20,6 +20,16 @@ impl Edits {
         self.replace(at..at, text);
     }
 
+    /// How many edits there are, for [`Edits::truncate`].
+    pub(crate) fn len(&self) -> usize {
+        self.0.len()
+    }
+
+    /// Drops the edits made since there were `len` of them.
+    pub(crate) fn truncate(&mut self, len: usize) {
+        self.0.truncate(len);
+    }
+
     /// Applies the edits in source order. An edit inside a range that another edit already replaced is dropped:
     /// the text it was for is gone.
     pub(crate) fn apply(mut self, source: &str) -> String {

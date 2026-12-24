@@ -434,7 +434,6 @@ fn a_name_the_file_does_not_explain_is_not_taken_for_a_batch() {
             "e = []\n[e.append(s) for s in [spark.readStream.table('e')]]",
             "e[0]",
         ),
-        ("", "spark.sql('SELECT * FROM STREAM ' + name)"),
         ("", "spark.sql('SELECT * FROM stream')"),
         // It may also be the start of a longer name, a table called as a clause, or no SQL at all.
         ("", "spark.sql(f'SELECT * FROM stream{n}')"),
@@ -443,16 +442,6 @@ fn a_name_the_file_does_not_explain_is_not_taken_for_a_batch() {
         ("", "spark.sql('SELECT * FROM (SELECT * FROM STREAM sort)')"),
         ("", "spark.sql('SELECT * FROM stream VERSION AS OF 3')"),
         ("", "spark.sql(\"SELECT 'a FROM STREAM b\")"),
-        // Two texts that Python joins.
-        ("", "spark.sql('SELECT * FROM ' 'STREAM(events)')"),
-        ("", "spark.sql('SELECT * FROM ' 'STREAM events')"),
-        ("", "spark.sql('SELECT * FROM ' + 'STREAM ' + name)"),
-        ("", "spark.sql('SELECT * FROM ' + 'STREAM' + '(events)')"),
-        ("", "spark.sql('SELECT * FROM ' 'STREAM' '(events)')"),
-        (
-            "",
-            "spark.sql('SELECT * FROM a' + ', STREAM(' + name + ')')",
-        ),
         // `case` sets a variable of the file.
         (
             "e = spark.readStream.table('e')\nmatch x:\n    case e: pass",
@@ -701,6 +690,30 @@ fn a_name_the_file_explains_is_followed() {
         ("", "spark.sql('SELECT * FROM STREAM left.events')", "table"),
         ("", "spark.sql('SELECT * FROM STREAM `where`')", "table"),
         ("", "spark.sql(f'SELECT * FROM STREAM {name}')", "table"),
+        ("", "spark.sql('SELECT * FROM STREAM ' + name)", "table"),
+        // Texts that Python joins.
+        ("", "spark.sql('SELECT * FROM ' 'STREAM(events)')", "table"),
+        ("", "spark.sql('SELECT * FROM ' 'STREAM events')", "table"),
+        (
+            "",
+            "spark.sql('SELECT * FROM ' + 'STREAM ' + name)",
+            "table",
+        ),
+        (
+            "",
+            "spark.sql('SELECT * FROM ' + 'STREAM' + '(events)')",
+            "table",
+        ),
+        (
+            "",
+            "spark.sql('SELECT * FROM ' 'STREAM' '(events)')",
+            "table",
+        ),
+        (
+            "",
+            "spark.sql('SELECT * FROM a' + ', STREAM(' + name + ')')",
+            "table",
+        ),
     ] {
         let python = joined(before, expression);
         assert!(
@@ -811,4 +824,151 @@ fn a_list_that_loses_every_item_loses_its_last_comma() {
         "import dlt\n@dlt.table(temporary=False,)\ndef a():\n    return spark.read.table('s')\n";
     let new = text(python);
     assert!(new.contains("@dp.materialized_view()\n"), "{new}");
+}
+
+/// Whether the converter takes the one table function of the file for a batch.
+fn is_batch(before: &str, value: &str) -> bool {
+    let python = format!("import dlt\n{before}\n@dlt.table\ndef output():\n    return {value}\n");
+    text(&python).contains("\n@dp.materialized_view\n")
+}
+
+#[test]
+fn the_values_in_a_text_decide_what_it_reads() {
+    let stream = "S = 'STREAM(events)'";
+    for (before, value) in [
+        (stream, "spark.sql(f'SELECT * FROM {S}')"),
+        (stream, "spark.sql(f'SELECT * FROM {S!s:>20}')"),
+        (stream, "spark.sql('SELECT * FROM {}'.format(S))"),
+        (stream, "spark.sql('SELECT * FROM {0}'.format(S))"),
+        (stream, "spark.sql('SELECT * FROM {t}'.format(t=S))"),
+        (stream, "spark.sql('SELECT * FROM %s' % S)"),
+        (
+            stream,
+            "spark.sql('SELECT * FROM %s WHERE a = %s' % (S, 1))",
+        ),
+        (stream, "spark.sql('SELECT * FROM ' + S)"),
+        (stream, "spark.sql('SELECT * FROM ' f'{S}')"),
+        ("", "spark.sql('SELECT * FROM STR' 'EAM(events)')"),
+        ("", "spark.sql('SELECT * FROM STR' + 'EAM(events)')"),
+        (
+            "",
+            "spark.sql(('SELECT * FROM STR'\n        'EAM(events)'))",
+        ),
+        ("P = 'STR'", "spark.sql(f'SELECT * FROM {P}EAM(events)')"),
+        ("P = 'EAM(b)'", "spark.sql(f'SELECT * FROM STR{P}')"),
+        ("P = 'STREAM'", "spark.sql(f'SELECT * FROM {P}(events)')"),
+        ("", "spark.sql(f'SELECT * FROM {source}')"),
+        ("from helpers import S", "spark.sql(f'SELECT * FROM {S}')"),
+        (
+            "S = 'a'\nS = 'STREAM(b)'",
+            "spark.sql(f'SELECT * FROM {S}')",
+        ),
+        ("S = 'a'\nexec(code)", "spark.sql(f'SELECT * FROM {S}')"),
+        ("", "spark.sql('SELECT * FROM {t}'.format(**options))"),
+    ] {
+        assert!(!is_batch(before, value), "{before}: {value}");
+    }
+}
+
+#[test]
+fn a_text_whose_values_are_shown_or_name_a_part_is_a_batch() {
+    for (before, value) in [
+        ("S = 'events'", "spark.sql(f'SELECT * FROM {S}')"),
+        ("S = 'events'", "spark.sql('SELECT * FROM %s' % S)"),
+        ("S = 'events'", "spark.sql('SELECT * FROM {}'.format(S))"),
+        ("S = 'events'", "spark.sql('SELECT * FROM ' + S)"),
+        ("S = 'a'\nS = 'b'", "spark.sql(f'SELECT * FROM {S}')"),
+        ("", "spark.sql(f'SELECT * FROM {catalog}.events')"),
+        ("", "spark.sql(f'SELECT {columns} FROM events')"),
+        ("", "spark.sql(f'SELECT * FROM events WHERE day = {day}')"),
+        ("", "spark.sql('SELECT * ' 'FROM events')"),
+        ("", "spark.sql('SELECT * ' + 'FROM events')"),
+        ("", "spark.read.table('a').withColumn('b', lit('stream'))"),
+        ("", "spark.read.table(f'{catalog}.stream')"),
+    ] {
+        assert!(is_batch(before, value), "{before}: {value}");
+    }
+}
+
+#[test]
+fn a_replaced_method_reads_what_its_new_function_reads() {
+    let load = "from pyspark.sql import DataFrame\ndef load(self):\n    return spark.readStream.table('e')\n";
+    for (set, value) in [
+        ("DataFrame.table = load", "spark.table('b').table()"),
+        ("DataFrame.sql = load", "spark.table('b').sql()"),
+        ("DataFrame.range = load", "spark.table('b').range()"),
+        ("setattr(DataFrame, name, load)", "spark.table('b').table()"),
+        (
+            "DataFrame.events = property(load)",
+            "spark.table('b').join(spark.table('c').events, 'id')",
+        ),
+    ] {
+        assert!(!is_batch(&format!("{load}{set}"), value), "{set}: {value}");
+        assert!(is_batch(load, value), "{value}");
+    }
+}
+
+#[test]
+fn a_name_from_an_unknown_module_is_not_hidden_by_a_comprehension() {
+    let star = "from helpers import *";
+    for lines in [
+        "x = [events for events in ()]",
+        "x = lambda events: events",
+        "x = [a for a in events]",
+    ] {
+        let python = |after: &str| {
+            format!(
+                "import dlt\n{star}\n@dlt.table\ndef output():\n    {lines}\n    return spark.table('b'){after}\n"
+            )
+        };
+        let joined = text(&python(".join(events, 'id')"));
+        assert!(!joined.contains("\n@dp.materialized_view\n"), "{joined}");
+    }
+    for value in [
+        "[spark.table('b') for events in () if events]",
+        "spark.table('b').transform(lambda events: events)",
+        "spark.table('b').transform(lambda a, events=1: a.limit(events))",
+    ] {
+        assert!(is_batch(star, value), "{value}");
+    }
+}
+
+#[test]
+fn a_computed_assignment_may_set_any_name() {
+    for name in ["math", "filter", "spark"] {
+        let value = format!("spark.table('b').join({name}, 'id')");
+        let import = "import math";
+        assert!(is_batch(import, &value), "{name}");
+        let computed = format!("{import}\nexec(\"{name} = spark.readStream.table('e')\")");
+        assert!(!is_batch(&computed, &value), "{name}");
+    }
+}
+
+#[test]
+fn a_change_through_another_name_is_seen() {
+    let list = "frames = [spark.read.table('b')]";
+    let stream = "spark.readStream.table('e')";
+    for change in [
+        format!("alias = frames\nalias[0] = {stream}"),
+        format!("alias = other = frames\nother.append({stream})"),
+        format!("alias = {{'a': frames}}\nalias['a'][0] = {stream}"),
+        format!("for alias in [frames]:\n    alias[0] = {stream}"),
+        format!("def change(alias):\n    alias[0] = {stream}\nchange(frames)"),
+        format!("def change(a, alias):\n    alias[0] = {stream}\nchange(1, alias=frames)"),
+        format!("def change(alias=frames):\n    alias[0] = {stream}\nchange()"),
+        format!("def change(*alias):\n    alias[0][0] = {stream}\nchange(1, frames)"),
+    ] {
+        let before = format!("{list}\n{change}");
+        assert!(!is_batch(&before, "frames[0]"), "{before}");
+    }
+    for other in [
+        "",
+        "alias = frames",
+        "others = []\nothers.append(1)",
+        "count = len(frames)\ncounts = {}\ncounts['a'] = count",
+        "def change(alias):\n    alias[0] = 1\nchange([])",
+    ] {
+        let before = format!("{list}\n{other}");
+        assert!(is_batch(&before, "frames[0]"), "{before}");
+    }
 }

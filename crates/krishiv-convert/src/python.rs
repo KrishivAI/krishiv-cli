@@ -17,6 +17,7 @@ use crate::{
 };
 
 mod reads;
+mod texts;
 
 const MODULE: &str = "from pyspark import pipelines as";
 const COMPUTED: &str = "left as written: the value is computed, and no code is run to find it. Compare it with the table in the guide by hand";

@@ -5,7 +5,7 @@
 //! those of its `SqlGraphRegistrationContext`. A clause that would change rows or access and has no equal there
 //! stays in the text: Spark then refuses the file.
 
-use std::ops::Range;
+use std::{collections::BTreeSet, ops::Range};
 
 use crate::{
     Check, Converted,
@@ -49,6 +49,7 @@ pub(crate) fn convert(file: &str, source: &str) -> Converted {
     };
     let mut edits = Edits::default();
     let mut checks = Vec::new();
+    let mut flows = Flows::of(source, &tokens);
     for statement in tokens.split(|t| t.kind == Kind::Symbol(b';')) {
         if statement.is_empty() {
             continue;
@@ -59,6 +60,7 @@ pub(crate) fn convert(file: &str, source: &str) -> Converted {
             edits: &mut edits,
             notes: &mut notes,
             checks: &mut checks,
+            flows: &mut flows,
         }
         .convert();
     }
@@ -237,7 +239,7 @@ fn word(source: &str, token: &Token, expected: &str) -> bool {
 struct Live {
     /// Prefixes of table names, up to the name.
     prefixes: Vec<Range<usize>>,
-    /// The tokens of the others, when nothing in the statement is called `live`.
+    /// The tokens of the others, where nothing they see is called `live`.
     unsure: Vec<usize>,
     /// Whether a table is read with `STREAM`.
     stream: bool,
@@ -252,6 +254,39 @@ struct Level {
     tables: bool,
     /// A `SELECT` stands at this level.
     select: bool,
+    /// The level is a query of its own, not a bracket within one.
+    query: bool,
+    /// The scope that all parts of the query see, as those of a `UNION` see its common table expressions.
+    base: usize,
+    /// The scope here.
+    scope: usize,
+}
+
+/// Where the names of a statement can be seen. Scope 0 is the whole statement.
+struct Scopes {
+    /// The scope around each one.
+    around: Vec<Option<usize>>,
+    /// The scopes in which something is called `live`.
+    declared: BTreeSet<usize>,
+}
+
+impl Scopes {
+    fn within(&mut self, scope: usize) -> usize {
+        self.around.push(Some(scope));
+        self.around.len() - 1
+    }
+
+    /// Whether something that `scope` sees is called `live`.
+    fn sees_live(&self, scope: usize) -> bool {
+        let mut at = Some(scope);
+        while let Some(scope) = at {
+            if self.declared.contains(&scope) {
+                return true;
+            }
+            at = self.around.get(scope).copied().flatten();
+        }
+        false
+    }
 }
 
 /// Finds `LIVE.` where a table's name stands. Elsewhere `live` can be an alias, a common table expression or a
@@ -266,6 +301,7 @@ fn live_prefixes(source: &str, tokens: &[Token]) -> Live {
         "FLOW",
         "REFERENCES",
     ];
+    const SET_OPERATORS: [&str; 4] = ["UNION", "EXCEPT", "INTERSECT", "MINUS"];
     const LIST_ENDS: [&str; 21] = [
         "WHERE",
         "GROUP",
@@ -300,7 +336,10 @@ fn live_prefixes(source: &str, tokens: &[Token]) -> Live {
     let mut live = Live::default();
     let mut others = Vec::new();
     let mut names = Vec::new();
-    let mut declared = false;
+    let mut scopes = Scopes {
+        around: vec![None],
+        declared: BTreeSet::new(),
+    };
     let mut outer = Vec::new();
     let mut level = Level::default();
     // Whether the next token stands where a table's name does.
@@ -315,6 +354,8 @@ fn live_prefixes(source: &str, tokens: &[Token]) -> Live {
                 level = Level {
                     tables: table,
                     select: false,
+                    query: false,
+                    ..level
                 };
             }
             Kind::Symbol(b')') => level = outer.pop().unwrap_or_default(),
@@ -324,7 +365,9 @@ fn live_prefixes(source: &str, tokens: &[Token]) -> Live {
             Kind::Word if symbol(before, b'.') => {}
             Kind::Word if word(source, token, "LIVE") => {
                 if !symbol(Some(i + 1), b'.') {
-                    declared |= !is(Some(i + 1), "TABLE") && !is(Some(i + 1), "VIEW");
+                    if !is(Some(i + 1), "TABLE") && !is(Some(i + 1), "VIEW") {
+                        scopes.declared.insert(level.scope);
+                    }
                 } else if let Some(name) = tokens.get(i + 2) {
                     let prefix = token.range.start..name.range.start;
                     let name = source.get(name.range.clone()).unwrap_or_default();
@@ -332,15 +375,29 @@ fn live_prefixes(source: &str, tokens: &[Token]) -> Live {
                         live.prefixes.push(prefix);
                         names.push(name);
                     } else {
-                        others.push((i, prefix, name));
+                        others.push((i, prefix, name, level.scope));
                     }
                 }
             }
             Kind::Word if word(source, token, "SELECT") => {
-                level = Level {
-                    tables: false,
-                    select: true,
-                };
+                if !level.query {
+                    level.base = scopes.within(level.scope);
+                    level.query = true;
+                }
+                level.scope = scopes.within(level.base);
+                level.tables = false;
+                level.select = true;
+            }
+            Kind::Word if word(source, token, "WITH") && symbol(before, b'(') => {
+                level.base = scopes.within(level.scope);
+                level.scope = level.base;
+                level.query = true;
+            }
+            Kind::Word if SET_OPERATORS.iter().any(|w| word(source, token, w)) => {
+                level.tables = false;
+                if level.query {
+                    level.scope = level.base;
+                }
             }
             Kind::Word if word(source, token, "FROM") => {
                 // Not `a IS DISTINCT FROM b`, `extract(YEAR FROM a)` or `trim(BOTH FROM a)`.
@@ -370,17 +427,98 @@ fn live_prefixes(source: &str, tokens: &[Token]) -> Live {
             _ => {}
         }
     }
-    if !declared {
-        for (at, prefix, name) in others {
-            // `SELECT LIVE.t.a FROM LIVE.t`
-            if names.iter().any(|n| n.eq_ignore_ascii_case(name)) {
-                live.prefixes.push(prefix);
-            } else {
-                live.unsure.push(at);
-            }
+    for (at, prefix, name, scope) in others {
+        if scopes.sees_live(scope) {
+            continue;
+        }
+        // `SELECT LIVE.t.a FROM LIVE.t`
+        if names.iter().any(|n| n.eq_ignore_ascii_case(name)) {
+            live.prefixes.push(prefix);
+        } else {
+            live.unsure.push(at);
         }
     }
     live
+}
+
+/// A name without its quotes. A backtick that is part of the name is written twice between them.
+fn plain_name(name: &str) -> String {
+    let mut plain = String::new();
+    for token in tokens(name).unwrap_or_default() {
+        let text = name.get(token.range).unwrap_or_default();
+        if token.kind == Kind::Quoted {
+            plain.push_str(&unquoted(text).replace("``", "`"));
+        } else {
+            plain.push_str(text);
+        }
+    }
+    plain
+}
+
+/// The names of the flows of a file.
+#[derive(Default)]
+struct Flows {
+    /// Flows that the file names, and those named so far, in lower case.
+    taken: BTreeSet<String>,
+    /// Tables and views, in lower case. One with a query has a flow of its name.
+    datasets: BTreeSet<String>,
+}
+
+impl Flows {
+    fn of(source: &str, tokens: &[Token]) -> Self {
+        let mut flows = Self::default();
+        for statement in tokens.split(|t| t.kind == Kind::Symbol(b';')) {
+            let is = |at: usize, w: &str| statement.get(at).is_some_and(|t| word(source, t, w));
+            if !is(0, "CREATE") {
+                continue;
+            }
+            let kinds = ["FLOW", "TABLE", "VIEW"];
+            let Some(kind) = (1..statement.len().min(7)).find(|&i| kinds.iter().any(|w| is(i, w)))
+            else {
+                continue;
+            };
+            let exists = is(kind + 1, "IF") && is(kind + 2, "NOT") && is(kind + 3, "EXISTS");
+            let mut at = kind + 1 + if exists { 3 } else { 0 };
+            if is(at, "LIVE") {
+                at += 2;
+            }
+            let Some(first) = statement.get(at) else {
+                continue;
+            };
+            // Up to a space, a bracket or the end. A name with a space around its dots is cut short.
+            let mut end = first.range.end;
+            for next in statement.iter().skip(at + 1) {
+                if next.range.start != end || next.kind == Kind::Symbol(b'(') {
+                    break;
+                }
+                end = next.range.end;
+            }
+            let name = source.get(first.range.start..end).unwrap_or_default();
+            let name = plain_name(name).to_lowercase();
+            if is(kind, "FLOW") {
+                flows.taken.insert(name);
+            } else {
+                flows.datasets.insert(name);
+            }
+        }
+        flows
+    }
+
+    /// A name that no other flow of the file has, as near to `wanted` as can be, for a flow into `target`.
+    fn name(&mut self, wanted: &str, target: &str) -> String {
+        let target = target.to_lowercase();
+        let mut name = wanted.to_owned();
+        let mut number = 1;
+        loop {
+            let key = name.to_lowercase();
+            let other = key != target && self.datasets.contains(&key);
+            if !other && self.taken.insert(key) {
+                return name;
+            }
+            number += 1;
+            name = format!("{wanted}_{number}");
+        }
+    }
 }
 
 /// The text of a `'...'` or `"..."` token.
@@ -403,6 +541,7 @@ struct Statement<'a, 'n> {
     edits: &'a mut Edits,
     notes: &'a mut Notes<'n>,
     checks: &'a mut Vec<Check>,
+    flows: &'a mut Flows,
 }
 
 impl Statement<'_, '_> {
@@ -550,16 +689,21 @@ impl Statement<'_, '_> {
 
     fn convert(&mut self) {
         let live = live_prefixes(self.source, self.tokens);
+        let before = self.edits.len();
         for range in live.prefixes {
             self.edits.delete(range);
         }
         if self.is(0, "CREATE") {
-            self.create();
+            if !self.create() {
+                self.edits.truncate(before);
+                self.unsupported();
+            }
         } else if self.are(0, "APPLY CHANGES INTO") {
             self.apply_changes();
         } else if self.is(0, "SET") || self.is(0, "USE") {
             self.note(0, self.tokens.len(), Outcome::Translated, "");
         } else {
+            self.edits.truncate(before);
             self.unsupported();
         }
         self.sources();
@@ -590,7 +734,8 @@ impl Statement<'_, '_> {
         }
     }
 
-    fn create(&mut self) {
+    /// False when a pipeline's file does not take the statement. The caller then drops its edits.
+    fn create(&mut self) -> bool {
         let mut at = 1;
         if self.are(at, "OR REFRESH") {
             self.cut(at, at + 2);
@@ -614,9 +759,10 @@ impl Statement<'_, '_> {
         } else if self.is(at, "VIEW") {
             (Dataset::View, 1, None)
         } else if at == private && self.is(at, "FLOW") {
-            return self.flow();
+            self.flow();
+            return true;
         } else {
-            return self.unsupported();
+            return false;
         };
         let kind = at;
         at += words;
@@ -644,6 +790,7 @@ impl Statement<'_, '_> {
             at = self.after_bracket(at);
         }
         self.clauses(at);
+        true
     }
 
     /// The column list: columns, constraints and expectations.
@@ -729,11 +876,8 @@ impl Statement<'_, '_> {
         }
         self.note(item.start, item.end, Outcome::Different, WARN_NOTE);
         let check = Check {
-            dataset: dataset_name.replace('`', ""),
-            name: self
-                .text(item.start + 1, item.start + 2)
-                .trim_matches('`')
-                .to_owned(),
+            dataset: plain_name(dataset_name),
+            name: plain_name(self.text(item.start + 1, item.start + 2)),
             expr: self.text(open + 1, after.saturating_sub(1)).to_owned(),
         };
         self.checks.push(check);
@@ -900,30 +1044,31 @@ impl Statement<'_, '_> {
         self.change_flow(after);
     }
 
-    /// A name for the flow into the table named at `from..to`. It has every part of the table's name, so that
-    /// `a.t` and `b.t` get two flows.
-    fn flow_name(&self, from: usize, to: usize) -> String {
-        let name = self.name(from, to);
-        let plain = |c: char| c.is_ascii_alphanumeric() || c == '_' || c == '.';
-        if name.chars().all(plain) {
-            name.replace('.', "_")
-        } else {
-            let mut flow = String::new();
-            let mut parameter = false;
-            for token in tokens(&name).unwrap_or_default() {
-                match token.kind {
-                    Kind::Symbol(b'{') => parameter = true,
-                    Kind::Symbol(b'}') => parameter = false,
-                    _ => {}
-                }
-                let text = name.get(token.range).unwrap_or_default();
-                // A dot in `${a.b}` is part of the parameter's name.
-                flow.push_str(match token.kind {
-                    Kind::Symbol(b'.') if !parameter => "_",
-                    _ => text.trim_matches('`'),
-                });
+    /// A name for the flow into the table named at `from..to`. It has every part of the table's name, and a number
+    /// when another flow has that name: `a.b` and `a_b` get two flows.
+    fn flow_name(&mut self, from: usize, to: usize) -> String {
+        let target = self.name(from, to);
+        let mut flow = String::new();
+        let mut parameter = false;
+        for token in tokens(&target).unwrap_or_default() {
+            match token.kind {
+                Kind::Symbol(b'{') => parameter = true,
+                Kind::Symbol(b'}') => parameter = false,
+                _ => {}
             }
-            format!("`{flow}`")
+            // A dot in `${a.b}` is part of the parameter's name.
+            if token.kind == Kind::Symbol(b'.') && !parameter {
+                flow.push('_');
+            } else {
+                flow.push_str(&plain_name(target.get(token.range).unwrap_or_default()));
+            }
+        }
+        let flow = self.flows.name(&flow, &plain_name(&target));
+        let plain = |c: char| c.is_ascii_alphanumeric() || c == '_';
+        if flow.chars().all(plain) && !target.contains('`') {
+            flow
+        } else {
+            format!("`{}`", flow.replace('`', "``"))
         }
     }
 
@@ -985,19 +1130,40 @@ impl Statement<'_, '_> {
         }
     }
 
-    /// Where the next clause of a change flow starts, from `at` on. A bracketed condition or query is skipped:
-    /// its words are not clauses.
+    /// Whether the word at `at` stands where a table or a value does, whatever it is called: `SEQUENCE BY columns`.
+    fn is_operand(&self, at: usize) -> bool {
+        const BEFORE: [&str; 10] = [
+            "AND", "BY", "FROM", "INTO", "LIKE", "NOT", "ON", "OR", "STREAM", "WHEN",
+        ];
+        let Some(before) = at.checked_sub(1) else {
+            return false;
+        };
+        BEFORE.iter().any(|w| self.is(before, w))
+            || self.tokens.get(before).is_some_and(
+                // `COLUMNS * STORED AS ...`: after a `*` a clause may start.
+                |t| matches!(t.kind, Kind::Symbol(s) if !matches!(s, b')' | b']' | b'}' | b'*')),
+            )
+    }
+
+    /// Where the next clause of a change flow starts, from `at` on. A bracketed condition or query, a parameter and
+    /// a name with dots are skipped: their words are not clauses.
     fn next_clause(&self, mut at: usize) -> usize {
         const CLAUSES: [&str; 9] = [
             "APPLY", "SEQUENCE", "COLUMNS", "STORED", "TRACK", "IGNORE", "SYSTEM", "KEYS", "FROM",
         ];
         while at < self.tokens.len() {
+            let name = self
+                .tokens
+                .get(at)
+                .is_some_and(|t| matches!(t.kind, Kind::Word | Kind::Quoted));
             if self.symbol(at, b'(') {
                 at = self.after_bracket(at);
             } else if self.symbol(at, b'.') {
-                at += 2;
-            } else if CLAUSES.iter().any(|w| self.is(at, w)) {
+                at = self.after_part(at + 1);
+            } else if CLAUSES.iter().any(|w| self.is(at, w)) && !self.is_operand(at) {
                 return at;
+            } else if name || self.after_parameter(at).is_some() {
+                at = self.after_part(at);
             } else {
                 at += 1;
             }
