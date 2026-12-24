@@ -82,8 +82,9 @@ Every `platform` command takes `--dir <DIR>`. Without it, `KRISHIV_PLATFORM_DIR`
 krishiv platform status --dir /path/to/krishiv
 ```
 
-The command in the installation folder is run only if you or root own it and its folder, and neither is writable by
-the group or by others. The `KRISHIV_TOKEN` variable is not passed to it.
+On Linux and macOS, the command in the installation folder is run only if you or root own it, the installation
+folder and its `bin` folder, and none of them is writable by the group or by others. A link is judged together with
+what it points to. The `KRISHIV_TOKEN` variable is not passed to the command.
 
 ## Coming from a 0.1 installation
 
