@@ -8,7 +8,7 @@ This repository holds:
 | Crate | What it is |
 |---|---|
 | [`krishiv-client`](crates/krishiv-client) | The client library: device login, a token store and typed requests to the platform API. |
-| [`krishiv-convert`](crates/krishiv-convert) | Compatibility with Databricks pipeline source files: rewrites them for open Spark's declarative pipelines, with a report. |
+| [`krishiv-convert`](crates/krishiv-convert) | Compatibility with Databricks pipeline source files: rewrites them for open Spark's declarative pipelines, with a report. Holds the command `krishiv convert`. |
 
 ## Use
 

@@ -384,7 +384,11 @@ dependencies = [
 name = "krishiv-convert"
 version = "0.1.0"
 dependencies = [
+ "clap",
+ "saphyr-parser",
  "serde_json",
+ "tempfile",
+ "thiserror",
 ]
 
 [[package]]

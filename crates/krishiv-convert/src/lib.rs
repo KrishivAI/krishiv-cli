@@ -1,14 +1,20 @@
 // SPDX-License-Identifier: Apache-2.0
 #![doc = include_str!("../README.md")]
 
+#[cfg(feature = "commands")]
+pub mod commands;
 mod edit;
+mod project;
 mod properties;
 mod py_lex;
 mod python;
 mod report;
+mod settings;
 mod sql;
 mod sql_lex;
+mod yaml;
 
+pub use project::{ConvertError, Options, Project};
 use report::Notes;
 pub use report::{ENGINE_VERSION, Entry, Outcome, Report};
 

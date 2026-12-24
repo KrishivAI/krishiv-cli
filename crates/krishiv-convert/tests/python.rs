@@ -375,6 +375,10 @@ fn a_name_the_file_does_not_explain_is_not_taken_for_a_batch() {
         ("a, b = load()", "b"),
         ("frames = {}\nframes['e'] = load()", "frames['e']"),
         (
+            "info = 'k'\nd = {}\nd[info] = spark.readStream.table('e')\ndef load():\n    return d",
+            "load()",
+        ),
+        (
             "if x:\n    e = spark.read.table('a')\nelse:\n    e = spark.readStream.table('a')",
             "e",
         ),

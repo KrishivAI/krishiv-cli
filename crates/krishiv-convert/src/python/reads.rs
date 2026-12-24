@@ -306,8 +306,8 @@ impl File<'_> {
                 }
             }
             if self.is_name(start)
-                && (self.symbol(start + 1, b'.') || self.symbol(start + 1, b'['))
-                && !LOGS.contains(&self.word(start + 2))
+                && (self.symbol(start + 1, b'[')
+                    || self.symbol(start + 1, b'.') && !LOGS.contains(&self.word(start + 2)))
             {
                 names.changed.insert(first.to_owned());
             }

@@ -43,6 +43,27 @@ The mapping follows the public Databricks documentation (read in December 2026) 
 `pyspark.pipelines`. `CREATE LIVE TABLE`, `CREATE LIVE VIEW` and `APPLY CHANGES INTO` are older forms that the current
 documentation no longer describes.
 
+## A whole project
+
+`Project::convert` reads one of these, and `krishiv convert <FILE> [DIR]` is the command for it:
+
+- a Databricks bundle: its folder, or its `databricks.yml` or `databricks.yaml`;
+- the settings of one pipeline, as YAML or as the JSON the Databricks API returns;
+- a `.py` or `.sql` file, or a folder of them. Settings files in such a folder are not read, only reported.
+
+The result is a project folder with one pipeline folder each, the checks beside them, and the report as
+`migration-report.md` and `migration-report.json`. Only files in the input's own folder are read; links, hidden files and
+folders, and a project that this converter wrote there are left out. A notebook has to be
+exported as a source file first.
+
+`--check` prints the report and writes nothing. The exit code is 0, 1 when the command failed or `--check` found
+something that does not carry over, and 2 for wrong use. With `--json` the report is one JSON object, and so is an
+error, on stderr.
+
+The project commands (`krishiv plan`, `krishiv deploy`) do not accept `pipeline/...` yet, so the result cannot be
+deployed with them today. A library path that starts with `../` is reported as not translated when a settings file is
+given alone: give the bundle's folder instead.
+
 ## Use
 
 ```rust
