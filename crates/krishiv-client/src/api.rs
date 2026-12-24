@@ -368,7 +368,18 @@ pub(crate) fn epoch_of(time: &str) -> Option<(i64, u32)> {
         return None;
     }
     let (year, month, day) = (number(0, 4)?, number(5, 2)?, number(8, 2)?);
-    let clock = number(11, 2)? * 3600 + number(14, 2)? * 60 + number(17, 2)?;
+    let (hour, minute, second) = (number(11, 2)?, number(14, 2)?, number(17, 2)?);
+    let leap = year % 4 == 0 && (year % 100 != 0 || year % 400 == 0);
+    let days = match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 => 28 + i64::from(leap),
+        _ => return None,
+    };
+    if !(1..=days).contains(&day) || hour > 23 || minute > 59 || second > 59 {
+        return None;
+    }
+    let clock = hour * 3600 + minute * 60 + second;
     let mut rest = time.get(19..)?;
     let mut nanos = 0;
     if let Some(fraction) = rest.strip_prefix('.') {
@@ -387,7 +398,11 @@ pub(crate) fn epoch_of(time: &str) -> Option<(i64, u32)> {
         if !(rest.len() == 6 && is(at, "+-") && is(at + 3, ":")) {
             return None;
         }
-        let seconds = number(at + 1, 2)? * 3600 + number(at + 4, 2)? * 60;
+        let (hours, minutes) = (number(at + 1, 2)?, number(at + 4, 2)?);
+        if hours > 23 || minutes > 59 {
+            return None;
+        }
+        let seconds = hours * 3600 + minutes * 60;
         if rest.starts_with('-') {
             -seconds
         } else {
@@ -451,6 +466,17 @@ mod tests {
             "2027-01-01T12:00:00",
             "2027-01-01T12:00:00+0100",
             "2027-01-01T12:00:00.Z",
+            "2027-13-01T12:00:00Z",
+            "2027-00-01T12:00:00Z",
+            "2027-04-31T12:00:00Z",
+            "2027-02-29T12:00:00Z",
+            "2100-02-29T12:00:00Z",
+            "2027-01-00T12:00:00Z",
+            "2027-01-01T24:00:00Z",
+            "2027-01-01T12:60:00Z",
+            "2027-01-01T12:00:60Z",
+            "2027-01-01T12:00:00+24:00",
+            "2027-01-01T12:00:00+01:60",
         ] {
             assert_eq!(epoch_of(not), None, "{not}");
         }

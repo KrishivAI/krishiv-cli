@@ -484,6 +484,7 @@ mod tests {
             "search --since yesterday",
             "search --until 99999d",
             "search --since 1969-12-31T23:00:00Z",
+            "search --since 2026-02-29T00:00:00Z",
         ] {
             let (_, requests, result) = run(words, Vec::new());
             assert_eq!(result, Err(api::EXIT_USAGE), "{words}");
