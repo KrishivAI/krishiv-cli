@@ -35,7 +35,7 @@ mod fake;
 pub mod commands {
     pub use crate::account::{LogoutArgs, WhoamiArgs, run_logout, run_whoami};
     pub use crate::login::{LoginArgs, run_login};
-    pub use crate::platform::{InitArgs, PlatformArgs, PlatformCommand, run_platform};
+    pub use crate::platform::{InitArgs, PlatformArgs, PlatformCommand, SetupArgs, run_platform};
     pub use crate::raw::{ApiArgs, run_api};
     pub use crate::sql::{Format, SqlArgs, run_sql};
 }
