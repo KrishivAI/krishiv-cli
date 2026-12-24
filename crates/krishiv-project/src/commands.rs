@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-//! The commands `krishiv init`, `dev`, `plan`, `deploy` and `rollback`, with their clap arguments.
+//! The commands `krishiv init`, `dev`, `plan`, `deploy`, `rollback`, `export` and `import`, with their clap arguments.
 //!
 //! Each `run_*` returns the process exit code.
 
@@ -60,6 +60,29 @@ pub struct PlanArgs {
     /// Print one JSON object.
     #[arg(long)]
     pub json: bool,
+}
+
+/// `krishiv export <ADDRESS> [-t <TARGET>]`. Runs on the platform of the target.
+#[derive(Debug, clap::Args)]
+pub struct ExportArgs {
+    /// The object: `saved_query/<name>`, `dashboard/<name>` or `alert/<name>`.
+    pub address: String,
+    /// The target whose workspace has it; the default target when absent.
+    #[arg(short = 't', long)]
+    pub target: Option<String>,
+    /// Print one JSON object, `{"address", "spec"}`, instead of YAML.
+    #[arg(long)]
+    pub json: bool,
+}
+
+/// `krishiv import <ADDRESS> [-t <TARGET>]`. Runs on the platform of the target; writes `krishiv.yaml`.
+#[derive(Debug, clap::Args)]
+pub struct ImportArgs {
+    /// The object: `saved_query/<name>`, `dashboard/<name>` or `alert/<name>`.
+    pub address: String,
+    /// The target whose workspace has it; the default target when absent.
+    #[arg(short = 't', long)]
+    pub target: Option<String>,
 }
 
 /// `krishiv deploy -t <TARGET>`. Runs on the platform of the target.
@@ -190,6 +213,47 @@ pub fn run_plan_on(
 ) -> i32 {
     let result = crate::remote::plan(args, root, connect, out);
     report_as(args.json, result, "plan", &mut std::io::stderr())
+}
+
+/// Runs `krishiv export`: prints an object of the target's workspace as `krishiv.yaml` declares it and changes
+/// nothing; the process exit code.
+pub fn run_export(args: &ExportArgs, root: &Path) -> i32 {
+    run_export_on(args, root, &mut sign_in, &mut std::io::stdout())
+}
+
+/// As [`run_export`], with the platform `connect` gives and the result on `out`.
+pub fn run_export_on(
+    args: &ExportArgs,
+    root: &Path,
+    connect: &mut Connect<'_>,
+    out: &mut dyn Write,
+) -> i32 {
+    let result = crate::export::export(args, root, connect, out);
+    report_as(args.json, result, "export", &mut std::io::stderr())
+}
+
+/// Runs `krishiv import`: adds an object of the target's workspace to the `krishiv.yaml` in the folder `root`; the
+/// process exit code.
+pub fn run_import(args: &ImportArgs, root: &Path) -> i32 {
+    run_import_on(
+        args,
+        root,
+        &mut sign_in,
+        &mut std::io::stdout(),
+        &mut std::io::stderr(),
+    )
+}
+
+/// As [`run_import`], with the platform `connect` gives, the result on `out` and an error on `err`.
+pub fn run_import_on(
+    args: &ImportArgs,
+    root: &Path,
+    connect: &mut Connect<'_>,
+    out: &mut dyn Write,
+    err: &mut dyn Write,
+) -> i32 {
+    let result = crate::export::import(args, root, connect, out);
+    report_as(false, result, "import", err)
 }
 
 /// Runs `krishiv deploy` on the project in the folder `root`, as whoever is signed in to the target's platform;
