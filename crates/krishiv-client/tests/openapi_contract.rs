@@ -20,6 +20,11 @@ struct Call {
     method: &'static str,
     request: Option<(&'static str, &'static [&'static str])>,
     answer: Option<(&'static str, &'static [&'static str])>,
+    /// The answer is one page of a list (`{"items": [<answer>], "next_page_token"}`) and the call sends the
+    /// `page_size` and `page_token` query parameters.
+    page: bool,
+    /// The other query parameters the call sends.
+    query: &'static [&'static str],
 }
 
 const CALLS: &[Call] = &[
@@ -38,29 +43,77 @@ const CALLS: &[Call] = &[
                 "interval",
             ],
         )),
+        page: false,
+        query: &[],
     },
     Call {
         path: "/api/v1/auth/token",
         method: "post",
         request: Some(("TokenRequest", &["grant_type", "device_code"])),
         answer: Some(("IssuedToken", &["access_token", "token_type", "expires_in"])),
+        page: false,
+        query: &[],
     },
     Call {
         path: "/api/v1/me",
         method: "get",
         request: None,
         answer: Some(("Me", &["id", "name", "email", "organization_admin"])),
+        page: false,
+        query: &[],
     },
     Call {
         path: "/api/v1/me/tokens/current",
         method: "delete",
         request: None,
         answer: None,
+        page: false,
+        query: &[],
+    },
+    Call {
+        path: "/api/v1/org/workspaces",
+        method: "get",
+        request: None,
+        answer: Some(("Workspace", &["id", "name"])),
+        page: true,
+        query: &[],
+    },
+    Call {
+        path: "/api/v1/w/{ws}/statements",
+        method: "post",
+        request: Some(("RunRequest", &["text", "compute", "wait_timeout"])),
+        answer: Some(("StatementBody", &["id", "state", "error"])),
+        page: false,
+        query: &[],
+    },
+    Call {
+        path: "/api/v1/w/{ws}/statements/{statement}",
+        method: "get",
+        request: None,
+        answer: Some(("StatementBody", &["id", "state", "error"])),
+        page: false,
+        query: &["wait_timeout"],
+    },
+    Call {
+        path: "/api/v1/w/{ws}/statements/{statement}/result",
+        method: "get",
+        request: None,
+        answer: Some(("ResultPage", &["columns", "rows", "next_page_token"])),
+        page: false,
+        query: &["page_token"],
+    },
+    Call {
+        path: "/api/v1/w/{ws}/statements/{statement}:cancel",
+        method: "post",
+        request: None,
+        answer: Some(("StatementBody", &["id", "state"])),
+        page: false,
+        query: &[],
     },
 ];
 
 /// The fields of an error answer the client reads (`{"error": {...}}`).
-const ERROR_FIELDS: &[&str] = &["code", "class", "message", "hint", "support_id"];
+const ERROR_FIELDS: &[&str] = &["code", "class", "sqlstate", "message", "hint", "support_id"];
 
 fn doc() -> Value {
     serde_json::from_str(DOC).unwrap_or_else(|e| panic!("openapi.json does not parse: {e}"))
@@ -74,6 +127,12 @@ fn properties<'a>(doc: &'a Value, name: &str) -> &'a serde_json::Map<String, Val
     doc["components"]["schemas"][name]["properties"]
         .as_object()
         .unwrap_or_else(|| panic!("schema {name} has no properties"))
+}
+
+fn has_query(op: &Value, name: &str) -> bool {
+    op["parameters"]
+        .as_array()
+        .is_some_and(|ps| ps.iter().any(|p| p["name"] == name && p["in"] == "query"))
 }
 
 #[test]
@@ -100,8 +159,30 @@ fn every_call_matches_the_pinned_document() {
                 assert!(props.contains_key(*field), "{name} has no field {field}");
             }
         }
+        for query in call.query {
+            assert!(
+                has_query(op, query),
+                "{} has no query parameter {query}",
+                call.path
+            );
+        }
         if let Some((name, read)) = call.answer {
-            let schema = &op["responses"]["200"]["content"]["application/json"]["schema"];
+            let mut schema = &op["responses"]["200"]["content"]["application/json"]["schema"];
+            if call.page {
+                assert!(
+                    schema["properties"]["next_page_token"].is_object(),
+                    "{} answers a page",
+                    call.path
+                );
+                for query in ["page_size", "page_token"] {
+                    assert!(
+                        has_query(op, query),
+                        "{} has no query parameter {query}",
+                        call.path
+                    );
+                }
+                schema = &schema["properties"]["items"]["items"];
+            }
             assert_eq!(
                 schema_ref(schema),
                 Some(name),
@@ -155,6 +236,30 @@ fn the_token_request_names_the_device_grant() {
         values.iter().any(|v| v == "device_code"),
         "GrantType has no device_code: {values:?}"
     );
+}
+
+#[test]
+fn a_statement_reports_its_failure_and_state_as_read() {
+    let doc = doc();
+    let failure = properties(&doc, "StatementFailure");
+    for field in ["class", "sqlstate", "message"] {
+        assert!(
+            failure.contains_key(field),
+            "StatementFailure has no field {field}"
+        );
+    }
+    // The enum is open: the known values, or any other string.
+    let states = doc["components"]["schemas"]["WireState"]["anyOf"][0]["enum"]
+        .as_array()
+        .unwrap_or_else(|| panic!("WireState lists no known values"));
+    for state in ["pending", "running", "succeeded", "failed", "cancelled"] {
+        assert!(
+            states.iter().any(|v| v == state),
+            "WireState has no {state}"
+        );
+    }
+    let column = properties(&doc, "ResultColumn");
+    assert!(column.contains_key("name"), "ResultColumn has no name");
 }
 
 /// A key of `node`, at any depth, that is prose or an annotation; the keys of a `properties` map are

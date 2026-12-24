@@ -130,8 +130,8 @@ pub(crate) fn columns(file: &str, text: &str) -> Result<Vec<(String, String)>, P
     })
 }
 
-/// True for a name a project, target, parameter or task may have: a lower-case letter, then lower-case
-/// letters, digits, `-` and `_`, 63 at most.
+/// True for a name a project, target or parameter may have: a lower-case letter, then lower-case
+/// letters, digits, `-` and `_`, 63 at most. Task keys follow the platform: [`check_task_key`].
 pub(crate) fn is_name(text: &str) -> bool {
     text.len() <= 63
         && text.starts_with(|c: char| c.is_ascii_lowercase())
@@ -426,19 +426,39 @@ fn resource(kind: Kind, entry: Entry) -> Read<Resource> {
     Ok(read)
 }
 
+/// Most tasks in one job: the platform's limit for a job definition.
+const MAX_TASKS: usize = 100;
+/// Most retries of one task: the platform's limit for a job definition.
+const MAX_RETRIES: u32 = 10;
+
 fn job(mut f: Fields) -> Read<Job> {
     let line = f.line;
     let compute = f.required("compute")?;
     let compute = text_of(compute, "compute")?;
     let trigger = f.take("trigger").map(trigger).transpose()?;
     let retries = match f.take("retries") {
-        Some(node) => number(node, "retries")?,
+        Some(node) => {
+            let at = node.line;
+            let retries = number(node, "retries")?;
+            if retries > MAX_RETRIES {
+                return Err(Fault::new(
+                    at,
+                    format!("`retries` is at most {MAX_RETRIES}, the platform's limit"),
+                ));
+            }
+            retries
+        }
         None => 0,
     };
+    let tasks_line = f
+        .left
+        .iter()
+        .find(|e| e.key == "tasks")
+        .map_or(line, |e| e.line);
     let mut tasks = BTreeMap::new();
     let mut waits = Vec::new();
     for entry in f.entries("tasks")? {
-        check_name(&entry.key, "task", entry.line)?;
+        check_task_key(&entry.key, entry.line)?;
         let read = task(entry.value)?;
         waits.extend(read.after.iter().map(|a| (entry.line, a.clone())));
         tasks.insert(entry.key, read);
@@ -446,6 +466,12 @@ fn job(mut f: Fields) -> Read<Job> {
     f.finish(&LATER_JOB)?;
     if tasks.is_empty() {
         return Err(Fault::new(line, "a job needs at least one task"));
+    }
+    if tasks.len() > MAX_TASKS {
+        return Err(Fault::new(
+            tasks_line,
+            format!("a job has at most {MAX_TASKS} tasks, the platform's limit"),
+        ));
     }
     if let Some((line, name)) = waits.iter().find(|(_, name)| !tasks.contains_key(name)) {
         return Err(Fault::new(*line, format!("`after`: no task `{name}`")));
@@ -679,6 +705,27 @@ fn check_name(name: &str, what: &str, line: usize) -> Read<()> {
     }
 }
 
+/// The platform's task key, `[a-z][a-z0-9_]{0,63}`: no `-`, and one character more than [`is_name`].
+fn check_task_key(key: &str, line: usize) -> Read<()> {
+    let valid = key.len() <= 64
+        && key.starts_with(|c: char| c.is_ascii_lowercase())
+        && key
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_');
+    if valid {
+        return Ok(());
+    }
+    let message = if key.contains('-') {
+        format!("`{key}` is not a task name: the platform's task keys have no `-`; use `_`")
+    } else {
+        format!(
+            "`{key}` is not a task name: use lower-case letters, digits and `_`, a letter first, \
+             64 at most"
+        )
+    };
+    Err(Fault::new(line, message))
+}
+
 fn check_node_placeholders(node: &Node, params: &BTreeMap<String, Param>) -> Read<()> {
     match &node.value {
         Value::Null => Ok(()),
@@ -765,6 +812,39 @@ mod tests {
             TaskRun::Sql("sql/rollup.sql".into())
         );
         assert_eq!(job.order(), Ok(vec!["load", "rollup"]));
+    }
+
+    #[test]
+    fn a_job_has_at_most_the_platforms_number_of_tasks() {
+        let job = |n: usize| {
+            let tasks: String = (0..n)
+                .map(|i| format!("      t{i}: {{ sql: a.sql }}\n"))
+                .collect();
+            format!(
+                "format: 1\nproject: p\nresources:\n  job/j:\n    compute: c\n    tasks:\n{tasks}"
+            )
+        };
+        assert!(Project::parse(&job(100)).is_ok());
+        let e = fault(&job(101));
+        assert!(e.starts_with("krishiv.yaml:6: "), "{e}");
+        assert!(e.contains("at most 100 tasks"), "{e}");
+    }
+
+    #[test]
+    fn a_task_key_is_as_long_as_the_platform_takes() {
+        let job = |key: &str| {
+            format!(
+                "format: 1\nproject: p\nresources:\n  job/j:\n    compute: c\n    tasks:\n      \
+                 {key}: {{ sql: a.sql }}\n"
+            )
+        };
+        assert!(Project::parse(&job(&"t".repeat(64))).is_ok());
+        for key in ["t".repeat(65), "Load".into()] {
+            let e = fault(&job(&key));
+            assert!(e.starts_with("krishiv.yaml:7: "), "{e}");
+            assert!(e.contains("letters, digits and `_`"), "{e}");
+        }
+        assert!(fault(&job("a-b")).contains("have no `-`"));
     }
 
     #[test]
@@ -949,6 +1029,22 @@ mod tests {
                 "resources:\n  job/j:\n    compute: c\n    retries: many\n    tasks: { a: { sql: a.sql } }",
                 6,
                 "a whole number",
+            ),
+            (
+                "resources:\n  job/j:\n    compute: c\n    retries: 11\n    tasks: { a: { sql: a.sql } }",
+                6,
+                "`retries` is at most 10",
+            ),
+            (
+                "resources:\n  job/j:\n    compute: c\n    tasks:\n      load-orders: { sql: a.sql }",
+                7,
+                "the platform's task keys have no `-`",
+            ),
+            (
+                "targets:\n  dev: { platform: https://a, workspace: w, patch: { job/j.retries: 11 } }\n\
+                 resources:\n  job/j:\n    compute: c\n    tasks: { a: { sql: a.sql } }",
+                4,
+                "`retries` is at most 10",
             ),
         ] {
             let e = fault(&format!("format: 1\nproject: p\n{body}\n"));
