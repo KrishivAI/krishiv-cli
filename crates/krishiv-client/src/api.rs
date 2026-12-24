@@ -44,9 +44,41 @@ pub(crate) enum PlatformError {
     /// The platform answered with an error.
     #[error("{0}")]
     Api(Box<ApiError>),
+    /// The named object (an installation, a compute) does not exist.
+    #[error("{0}")]
+    NotFound(String),
+    /// A statement ran and failed (or was cancelled): the engine's or the platform's error.
+    #[error("{0}")]
+    Statement(Box<StatementError>),
+    /// SIGINT or SIGTERM ended the command after it cancelled what it had started.
+    #[error("interrupted")]
+    Interrupted,
     /// Anything else (stdin unreadable, an answer missing a field).
     #[error("{0}")]
     Other(String),
+}
+
+/// A statement's failure as `GET /statements/{id}` reports it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct StatementError {
+    /// The statement's id (`stmt_...`).
+    pub(crate) id: String,
+    /// `error.class`, e.g. `TABLE_OR_VIEW_NOT_FOUND`; `CANCELLED` for a cancelled statement.
+    pub(crate) class: String,
+    /// `error.sqlstate`, when known.
+    pub(crate) sqlstate: Option<String>,
+    /// `error.message`.
+    pub(crate) message: String,
+}
+
+impl std::fmt::Display for StatementError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "[{}] {}", self.class, self.message)?;
+        if let Some(state) = &self.sqlstate {
+            write!(f, " SQLSTATE: {state}")?;
+        }
+        write!(f, "\nstatement: {}", self.id)
+    }
 }
 
 impl PlatformError {
@@ -57,20 +89,26 @@ impl PlatformError {
                 EXIT_USAGE
             }
             Self::Auth(_) => EXIT_AUTH,
+            Self::NotFound(_) => EXIT_NOT_FOUND,
             Self::Api(e) => match e.status {
                 401 | 403 => EXIT_AUTH,
                 404 => EXIT_NOT_FOUND,
+                // A compute that did not start (`409 not_ready`) never ran the statement: §3.3's 3, not 6.
+                _ if matches!(e.code.as_deref(), Some("quota_exceeded" | "not_ready")) => {
+                    EXIT_NOT_RUN
+                }
                 409 | 412 => EXIT_CONFLICT,
                 429 => EXIT_NOT_RUN,
-                _ if e.code.as_deref() == Some("quota_exceeded") => EXIT_NOT_RUN,
                 _ => EXIT_FAILED,
             },
-            Self::Store(_) | Self::Http(_) | Self::Other(_) => EXIT_FAILED,
+            Self::Interrupted => crate::platform::EXIT_INTERRUPTED,
+            Self::Store(_) | Self::Http(_) | Self::Statement(_) | Self::Other(_) => EXIT_FAILED,
         }
     }
 
     /// The `--json` form of the error (one object, for stderr):
     /// `{"error": {"code", "class", "sqlstate", "message", "hint", "request_id"}}`; a field nobody knows is null.
+    /// `sql` adds `statement`, the statement's id, once the platform accepted it.
     pub(crate) fn to_json(&self) -> Value {
         let (code, class, sqlstate, message, hint, request_id) = match self {
             Self::Api(e) => (
@@ -81,12 +119,22 @@ impl PlatformError {
                 e.hint.clone(),
                 e.request_id.clone(),
             ),
+            Self::Statement(e) => (
+                Some("statement_failed".to_owned()),
+                Some(e.class.clone()),
+                e.sqlstate.clone(),
+                e.message.clone(),
+                None,
+                None,
+            ),
             other => {
                 let code = match other {
                     Self::Usage(_)
                     | Self::Store(StoreError::Storage(_) | StoreError::HostMissing) => "usage",
                     Self::Auth(_) => "unauthenticated",
+                    Self::NotFound(_) => "not_found",
                     Self::Http(_) => "unreachable",
+                    Self::Interrupted => "interrupted",
                     _ => "failed",
                 };
                 (
@@ -382,6 +430,7 @@ mod tests {
             (api(403, None), EXIT_AUTH),
             (api(404, None), EXIT_NOT_FOUND),
             (api(409, Some("conflict")), EXIT_CONFLICT),
+            (api(409, Some("not_ready")), EXIT_NOT_RUN),
             (api(412, None), EXIT_CONFLICT),
             (api(429, None), EXIT_NOT_RUN),
             (api(400, Some("quota_exceeded")), EXIT_NOT_RUN),
