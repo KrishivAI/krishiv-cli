@@ -1,0 +1,32 @@
+[package]
+name = "krishiv-convert"
+description = "Converts Databricks pipeline source files to Spark Declarative Pipelines, with a report of what did not carry over"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+authors.workspace = true
+readme = "README.md"
+keywords = ["krishiv", "spark", "pipelines", "migration"]
+categories = ["development-tools", "parser-implementations"]
+# Not released yet: `krishiv` has no pipelines in its project commands to deploy the result with.
+publish = false
+
+[dependencies]
+clap = { workspace = true, optional = true }
+saphyr-parser.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+
+[features]
+# The command `convert` with its flags, for a binary built with clap.
+default = ["commands"]
+commands = ["dep:clap"]
+
+[lints]
+workspace = true

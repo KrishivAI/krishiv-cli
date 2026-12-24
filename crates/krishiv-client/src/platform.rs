@@ -1,8 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0
-//! `krishiv platform init | status | start | stop`: a platform installed on this machine by its installer
+//! `krishiv platform setup | init | status | start | stop`: a platform installed on this machine by its installer
 //! (`install.sh`, compose or single-binary form). The installer writes the installation's own host command,
-//! `<dir>/krishiv`, next to `.install.json`; these commands call it, so they carry no platform code and stay in
-//! step with the installed release. `--print` prints the command instead of running it.
+//! `<dir>/bin/krishiv-host` (`<dir>/krishiv` before platform 0.2), next to `.install.json`; these commands call it, so they carry no platform code and stay in
+//! step with the installed release. `--print` prints the command instead of running it. `setup` is the one that runs
+//! the installer itself ([`setup`](self::setup) module).
 
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -12,11 +13,15 @@ use serde_json::Value;
 
 use crate::api::{self, EXIT_FAILED, PlatformError};
 
+mod setup;
+
+pub use setup::SetupArgs;
+
 /// `krishiv platform`.
 #[derive(Debug, clap::Args)]
 pub struct PlatformArgs {
     /// The installation's folder. Default `KRISHIV_PLATFORM_DIR`, else `~/krishiv` (the installer's default).
-    /// On Unix the folder and its host command `<dir>/krishiv` must belong to you or to root and be writable
+    /// On Unix the folder and its host command (`<dir>/bin/krishiv-host`, or `<dir>/krishiv`) must belong to you or to root and be writable
     /// by no one else, or nothing runs.
     #[arg(long, value_name = "DIR", global = true)]
     pub(crate) dir: Option<PathBuf>,
@@ -30,11 +35,15 @@ pub struct PlatformArgs {
     pub(crate) command: PlatformCommand,
 }
 
-/// A `krishiv platform` command. Each runs the installation's host command `<dir>/krishiv`; its exit code is
+/// A `krishiv platform` command. Each but `setup` runs the installation's host command; its exit code is
 /// this command's when it is 0 or 1, and any other code is reported and ends with 1 (130 after Ctrl-C).
 #[derive(Debug, clap::Subcommand)]
 pub enum PlatformCommand {
-    /// First-run setup: `<dir>/krishiv admin init`, which prints a one-use setup link for the first admin.
+    /// Install a platform release: download its `install.sh`, check the SHA-256 against the release's
+    /// `SHA256SUMS`, and run it. The exit code is the installer's (0 done or already installed, 1 failed,
+    /// 2 something is missing, 3 an install exists, 64 usage).
+    Setup(SetupArgs),
+    /// First-run setup: the host command's `admin init`, which prints a one-use setup link for the first admin.
     Init(InitArgs),
     /// Whether the platform is ready, its version and addresses.
     Status,
@@ -44,7 +53,7 @@ pub enum PlatformCommand {
     Stop,
 }
 
-/// `krishiv platform init`'s flags, passed to `<dir>/krishiv admin init` as given.
+/// `krishiv platform init`'s flags, passed to the host command's `admin init` as given.
 #[derive(Debug, clap::Args)]
 pub struct InitArgs {
     /// A new setup link when setup was started and the link is lost.
@@ -106,6 +115,17 @@ fn default_dir() -> Option<PathBuf> {
     })
 }
 
+/// The installation's host command: `<dir>/bin/krishiv-host`, else `<dir>/krishiv` (releases before 0.2).
+fn host_command(dir: &Path) -> PathBuf {
+    let host = dir.join("bin").join("krishiv-host");
+    // A link that points nowhere is still this installation's: it is reported, not passed over.
+    if host.symlink_metadata().is_ok() {
+        host
+    } else {
+        dir.join("krishiv")
+    }
+}
+
 /// The exit code a program's status stands for: its code, else 128 + the signal that ended it (Unix).
 fn exit_code(status: std::process::ExitStatus) -> i32 {
     #[cfg(unix)]
@@ -155,9 +175,14 @@ pub(crate) fn platform(
         PlatformError::Usage(format!("cannot make {} absolute: {e}", dir.display()))
     })?;
     let dir = dir.as_path();
+    if let PlatformCommand::Setup(setup_args) = &args.command {
+        return setup::setup(setup_args, dir, args.print, runner, out);
+    }
     let form = read_form(dir)?;
-    let host = dir.join("krishiv");
+    let host = host_command(dir);
     let words: Vec<String> = match &args.command {
+        // Returned above.
+        PlatformCommand::Setup(_) => Vec::new(),
         PlatformCommand::Init(init) => {
             let mut w = vec!["admin".to_owned(), "init".to_owned()];
             if init.recover {
@@ -240,15 +265,25 @@ pub(crate) fn platform(
 /// after SIGINT or SIGTERM too.
 pub(crate) const EXIT_INTERRUPTED: i32 = 130;
 
-/// On Unix, refuses to run `host` unless the folder, the host command and (when it is a link) the file it
-/// points to and that file's folder each belong to this user or to root and are writable by no one else: a
-/// host command another user can replace would run their code as you. Elsewhere it checks nothing.
+/// On Unix, refuses to run `host` unless the installation folder, the folder `host` is in (`bin`), the host
+/// command and (when it is a link) the file it points to and that file's folder each belong to this user or to
+/// root and are writable by no one else, a linked folder judged by what it points to as well: a host command
+/// another user can replace would run their code as you. Elsewhere it checks nothing.
 fn trusted(dir: &Path, host: &Path) -> Result<(), PlatformError> {
     #[cfg(unix)]
     {
-        let target = std::fs::canonicalize(host)
-            .map_err(|e| PlatformError::Other(format!("cannot resolve {}: {e}", host.display())))?;
-        let mut paths = vec![dir.to_path_buf(), host.to_path_buf(), target.clone()];
+        let resolve = |path: &Path| {
+            std::fs::canonicalize(path).map_err(|e| {
+                PlatformError::Other(format!("cannot resolve {}: {e}", path.display()))
+            })
+        };
+        let target = resolve(host)?;
+        let mut paths = vec![dir.to_path_buf(), resolve(dir)?];
+        // Whoever can write the folder holding `host` can replace it after this check.
+        if let Some(parent) = host.parent() {
+            paths.extend([parent.to_path_buf(), resolve(parent)?]);
+        }
+        paths.extend([host.to_path_buf(), target.clone()]);
         if let Some(parent) = target.parent() {
             paths.push(parent.to_path_buf());
         }
@@ -620,6 +655,69 @@ mod tests {
         std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o770)).unwrap();
         let (result, _, _) = run_with(&args(PlatformCommand::Start), dir.path(), (0, ""));
         assert!(result.is_err());
+    }
+
+    #[test]
+    fn the_host_command_under_bin_is_preferred_to_the_old_one() {
+        let dir = install("compose");
+        let bin = dir.path().join("bin");
+        std::fs::create_dir(&bin).unwrap();
+        let host = bin.join("krishiv-host");
+        std::fs::write(&host, "#!/bin/sh\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            for p in [&bin, &host] {
+                std::fs::set_permissions(p, std::fs::Permissions::from_mode(0o755)).unwrap();
+            }
+        }
+        let (result, calls, _) = run_with(&args(PlatformCommand::Start), dir.path(), (0, ""));
+        assert_eq!(result.unwrap(), 0);
+        assert_eq!(calls[0].0, host);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_folder_others_can_write_on_the_way_to_the_host_command_stops_it() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+        let mode = |p: &Path, m: u32| {
+            std::fs::set_permissions(p, std::fs::Permissions::from_mode(m)).unwrap();
+        };
+        let start = |dir: &Path| run_with(&args(PlatformCommand::Start), dir, (0, ""));
+
+        // `bin/krishiv-host` links to a protected file elsewhere: whoever writes `bin` can repoint it.
+        let dir = install("compose");
+        let bin = dir.path().join("bin");
+        std::fs::create_dir(&bin).unwrap();
+        symlink(dir.path().join("krishiv"), bin.join("krishiv-host")).unwrap();
+        mode(&bin, 0o777);
+        let (result, calls, _) = start(dir.path());
+        let e = result.unwrap_err();
+        assert!(e.to_string().contains("writable by group or others"), "{e}");
+        assert!(calls.is_empty());
+        mode(&bin, 0o755);
+        assert_eq!(start(dir.path()).0.unwrap(), 0);
+
+        // `bin` is itself a link: the folder it points to is judged.
+        let other = tempfile::tempdir().unwrap();
+        let real = other.path().join("bin");
+        std::fs::rename(&bin, &real).unwrap();
+        symlink(&real, &bin).unwrap();
+        mode(&real, 0o770);
+        let (result, calls, _) = start(dir.path());
+        assert!(result.is_err());
+        assert!(calls.is_empty());
+        mode(&real, 0o755);
+        assert_eq!(start(dir.path()).0.unwrap(), 0);
+
+        // So is the folder a linked installation folder points to.
+        let link = other.path().join("install");
+        symlink(dir.path(), &link).unwrap();
+        assert_eq!(start(&link).0.unwrap(), 0);
+        mode(dir.path(), 0o770);
+        let (result, calls, _) = start(&link);
+        assert!(result.is_err());
+        assert!(calls.is_empty());
     }
 
     /// The real process path: a host command that is a shell script.
