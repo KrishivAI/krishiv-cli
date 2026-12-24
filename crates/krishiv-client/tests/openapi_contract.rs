@@ -110,6 +110,267 @@ const CALLS: &[Call] = &[
         page: false,
         query: &[],
     },
+    Call {
+        path: "/api/v1/org/agents",
+        method: "get",
+        request: None,
+        answer: Some((
+            "Agent",
+            &[
+                "id",
+                "name",
+                "state",
+                "owner",
+                "purpose",
+                "software",
+                "suspension_reason",
+                "created_at",
+            ],
+        )),
+        page: true,
+        query: &[],
+    },
+    Call {
+        path: "/api/v1/org/agents",
+        method: "post",
+        request: Some(("CreateAgent", &["name", "owner", "purpose", "software"])),
+        answer: Some((
+            "Agent",
+            &[
+                "id",
+                "name",
+                "state",
+                "owner",
+                "purpose",
+                "software",
+                "suspension_reason",
+                "created_at",
+            ],
+        )),
+        page: false,
+        query: &[],
+    },
+    Call {
+        path: "/api/v1/org/agents/{agent}",
+        method: "get",
+        request: None,
+        answer: Some((
+            "Agent",
+            &[
+                "id",
+                "name",
+                "state",
+                "owner",
+                "purpose",
+                "software",
+                "suspension_reason",
+                "created_at",
+            ],
+        )),
+        page: false,
+        query: &[],
+    },
+    Call {
+        path: "/api/v1/org/agents/{agent}:suspend",
+        method: "post",
+        request: Some(("SuspendAgent", &["reason"])),
+        answer: Some((
+            "Agent",
+            &[
+                "id",
+                "name",
+                "state",
+                "owner",
+                "purpose",
+                "software",
+                "suspension_reason",
+                "created_at",
+            ],
+        )),
+        page: false,
+        query: &[],
+    },
+    Call {
+        path: "/api/v1/org/agents/{agent}:resume",
+        method: "post",
+        request: None,
+        answer: Some((
+            "Agent",
+            &[
+                "id",
+                "name",
+                "state",
+                "owner",
+                "purpose",
+                "software",
+                "suspension_reason",
+                "created_at",
+            ],
+        )),
+        page: false,
+        query: &[],
+    },
+    Call {
+        path: "/api/v1/org/agents/{agent}/credentials",
+        method: "get",
+        request: None,
+        answer: Some((
+            "AgentCredential",
+            &[
+                "id",
+                "client_id",
+                "created_at",
+                "expires_at",
+                "last_used_at",
+            ],
+        )),
+        page: true,
+        query: &[],
+    },
+    Call {
+        path: "/api/v1/org/agents/{agent}/credentials",
+        method: "post",
+        request: Some(("CreateCredential", &["expires_at"])),
+        answer: Some((
+            "NewCredential",
+            &["client_id", "client_secret", "expires_at", "id"],
+        )),
+        page: false,
+        query: &[],
+    },
+    Call {
+        path: "/api/v1/org/agents/{agent}/credentials/{credential}",
+        method: "delete",
+        request: None,
+        answer: None,
+        page: false,
+        query: &[],
+    },
+    Call {
+        path: "/api/v1/w/{ws}/agents",
+        method: "get",
+        request: None,
+        answer: Some((
+            "Agent",
+            &[
+                "id",
+                "name",
+                "state",
+                "owner",
+                "purpose",
+                "software",
+                "suspension_reason",
+                "created_at",
+            ],
+        )),
+        page: true,
+        query: &[],
+    },
+    Call {
+        path: "/api/v1/w/{ws}/agents",
+        method: "post",
+        request: Some(("AdmitAgent", &["agent"])),
+        answer: Some((
+            "Agent",
+            &[
+                "id",
+                "name",
+                "state",
+                "owner",
+                "purpose",
+                "software",
+                "suspension_reason",
+                "created_at",
+            ],
+        )),
+        page: false,
+        query: &[],
+    },
+    Call {
+        path: "/api/v1/w/{ws}/agents/{agent}",
+        method: "delete",
+        request: None,
+        answer: None,
+        page: false,
+        query: &[],
+    },
+    Call {
+        path: "/api/v1/w/{ws}/proposals",
+        method: "get",
+        request: None,
+        answer: Some((
+            "Proposal",
+            &[
+                "id",
+                "state",
+                "summary",
+                "verb",
+                "proposer",
+                "target",
+                "object_type",
+                "object_id",
+                "expires_at",
+                "error_class",
+            ],
+        )),
+        page: true,
+        query: &[],
+    },
+    Call {
+        path: "/api/v1/w/{ws}/proposals/{proposal}",
+        method: "get",
+        request: None,
+        answer: Some((
+            "ProposalDetail",
+            &["id", "state", "summary", "proposer", "payload"],
+        )),
+        page: false,
+        query: &[],
+    },
+    Call {
+        path: "/api/v1/w/{ws}/proposals/{proposal}:accept",
+        method: "post",
+        request: None,
+        answer: Some((
+            "Proposal",
+            &[
+                "id",
+                "state",
+                "summary",
+                "verb",
+                "proposer",
+                "target",
+                "object_type",
+                "object_id",
+                "expires_at",
+                "error_class",
+            ],
+        )),
+        page: false,
+        query: &[],
+    },
+    Call {
+        path: "/api/v1/w/{ws}/proposals/{proposal}:reject",
+        method: "post",
+        request: None,
+        answer: Some((
+            "Proposal",
+            &[
+                "id",
+                "state",
+                "summary",
+                "verb",
+                "proposer",
+                "target",
+                "object_type",
+                "object_id",
+                "expires_at",
+                "error_class",
+            ],
+        )),
+        page: false,
+        query: &[],
+    },
 ];
 
 /// The fields of an error answer the client reads (`{"error": {...}}`).
@@ -123,10 +384,23 @@ fn schema_ref(schema: &Value) -> Option<&str> {
     schema.get("$ref")?.as_str()?.rsplit('/').next()
 }
 
-fn properties<'a>(doc: &'a Value, name: &str) -> &'a serde_json::Map<String, Value> {
-    doc["components"]["schemas"][name]["properties"]
-        .as_object()
-        .unwrap_or_else(|| panic!("schema {name} has no properties"))
+/// The properties of a schema, with those of every `allOf` part.
+fn properties(doc: &Value, name: &str) -> serde_json::Map<String, Value> {
+    fn collect(doc: &Value, schema: &Value, into: &mut serde_json::Map<String, Value>) {
+        if let Some(name) = schema_ref(schema) {
+            collect(doc, &doc["components"]["schemas"][name], into);
+        }
+        for part in schema["allOf"].as_array().into_iter().flatten() {
+            collect(doc, part, into);
+        }
+        if let Some(own) = schema["properties"].as_object() {
+            into.extend(own.clone());
+        }
+    }
+    let mut found = serde_json::Map::new();
+    collect(doc, &doc["components"]["schemas"][name], &mut found);
+    assert!(!found.is_empty(), "schema {name} has no properties");
+    found
 }
 
 fn has_query(op: &Value, name: &str) -> bool {
@@ -167,7 +441,12 @@ fn every_call_matches_the_pinned_document() {
             );
         }
         if let Some((name, read)) = call.answer {
-            let mut schema = &op["responses"]["200"]["content"]["application/json"]["schema"];
+            let status = if op["responses"]["200"].is_object() {
+                "200"
+            } else {
+                "201"
+            };
+            let mut schema = &op["responses"][status]["content"]["application/json"]["schema"];
             if call.page {
                 assert!(
                     schema["properties"]["next_page_token"].is_object(),

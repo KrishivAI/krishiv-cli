@@ -618,7 +618,7 @@ fn is_workspace_id(text: &str) -> bool {
 /// case folding and NFC; this looks for the name as written first, then for one equal ignoring case (Unicode
 /// lower case), which finds the same workspace for every name that is already in NFC. A name the workspace
 /// had before a rename is not found here: the error says to use the id.
-fn workspace_id(
+pub(crate) fn workspace_id(
     client: &Client,
     token: &str,
     name: &str,
@@ -678,7 +678,7 @@ fn workspace_id(
 }
 
 /// A `GET` of the statement's state or a result page, retried when the platform is busy (429, 503).
-fn read(
+pub(crate) fn read(
     client: &Client,
     url: &str,
     token: &str,
@@ -723,7 +723,10 @@ fn statement_text(args: &SqlArgs, stdin: &mut dyn Read) -> Result<String, Platfo
 
 /// The JSON of a 2xx answer. A 401 is [`PlatformError::Auth`] with the way back in (`krishiv login`); a 403
 /// and every other status stay the platform's error, whose status picks the exit code.
-fn answer(client: &Client, resp: &crate::http::Response) -> Result<Value, PlatformError> {
+pub(crate) fn answer(
+    client: &Client,
+    resp: &crate::http::Response,
+) -> Result<Value, PlatformError> {
     if matches!(resp.status, 401) {
         let e = ApiError::from_response(resp);
         return Err(PlatformError::Auth(format!(
@@ -767,7 +770,7 @@ pub(crate) fn segment(text: &str) -> String {
 
 /// A key unique to this submit. The platform runs a statement once per key, so a later retry of the same
 /// submit (after an answer lost on the way back) would send this key again; this client does not retry yet.
-fn idempotency_key() -> String {
+pub(crate) fn idempotency_key() -> String {
     let nanos = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |d| d.as_nanos());
