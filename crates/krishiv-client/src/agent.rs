@@ -201,7 +201,10 @@ pub(crate) fn agent(
             let profile = api::profile_name(args.profile.as_deref());
             review(&s, agent, &profile, args.json, out, err)?;
         }
-        AgentCommand::Credential { command } => credential(&s, command, args.json, out, err)?,
+        AgentCommand::Credential { command } => {
+            let profile = api::profile_name(args.profile.as_deref());
+            credential(&s, command, &profile, args.json, out, err)?;
+        }
         AgentCommand::Admit { agent, workspace } => {
             let id = id_of(&s, agent)?;
             let ws = s.workspace(workspace)?;
@@ -360,6 +363,7 @@ const CREDENTIAL_HEADER: [&str; 5] = ["ID", "CLIENT ID", "CREATED", "EXPIRES", "
 fn credential(
     s: &Routes,
     command: &CredentialCommand,
+    profile: &str,
     json_output: bool,
     out: &mut dyn Write,
     err: &mut dyn Write,
@@ -377,10 +381,11 @@ fn credential(
             let lost = |e: std::io::Error| {
                 PlatformError::Other(format!(
                     "credential {} was made but its secret could not be written ({e}); end it with `krishiv \
-                     agent credential revoke {} {}`",
+                     agent credential revoke {} {} --profile {}`",
                     text(&made, "id"),
                     api::clean(&id),
-                    text(&made, "id")
+                    text(&made, "id"),
+                    shell_word(profile)
                 ))
             };
             if json_output {
@@ -691,12 +696,15 @@ mod tests {
                         expires_at: None,
                     },
                 },
-                profile: None,
+                profile: Some("default".into()),
                 json,
             };
             let failed = agent(&args, &env, &mut Closed, &mut Vec::new()).unwrap_err();
             let said = failed.to_string();
-            assert!(said.contains(&format!("revoke {SP} agc_1")), "{said}");
+            assert!(
+                said.contains(&format!("revoke {SP} agc_1 --profile default")),
+                "{said}"
+            );
             assert!(!said.contains("s3cret"), "{said}");
         }
     }
