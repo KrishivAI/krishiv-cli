@@ -352,6 +352,66 @@ pub(crate) fn rfc3339(epoch_seconds: u64) -> String {
     )
 }
 
+/// The instant an RFC 3339 time names, as seconds since the Unix epoch and nanoseconds; `None` when it is not one.
+pub(crate) fn epoch_of(time: &str) -> Option<(i64, u32)> {
+    let number = |from: usize, len: usize| -> Option<i64> {
+        let digits = time.get(from..from + len)?;
+        digits.bytes().all(|b| b.is_ascii_digit()).then_some(())?;
+        digits.parse().ok()
+    };
+    let is = |at: usize, any: &str| {
+        time.as_bytes()
+            .get(at)
+            .is_some_and(|b| any.as_bytes().contains(b))
+    };
+    if !(is(4, "-") && is(7, "-") && is(10, "Tt ") && is(13, ":") && is(16, ":")) {
+        return None;
+    }
+    let (year, month, day) = (number(0, 4)?, number(5, 2)?, number(8, 2)?);
+    let clock = number(11, 2)? * 3600 + number(14, 2)? * 60 + number(17, 2)?;
+    let mut rest = time.get(19..)?;
+    let mut nanos = 0;
+    if let Some(fraction) = rest.strip_prefix('.') {
+        rest = fraction.trim_start_matches(|c: char| c.is_ascii_digit());
+        let digits = &fraction[..fraction.len() - rest.len()];
+        if digits.is_empty() {
+            return None;
+        }
+        // Digits past the ninth are below a nanosecond.
+        nanos = format!("{digits:0<9}").get(..9)?.parse().ok()?;
+    }
+    let offset = if rest.eq_ignore_ascii_case("z") {
+        0
+    } else {
+        let at = time.len().checked_sub(rest.len())?;
+        if !(rest.len() == 6 && is(at, "+-") && is(at + 3, ":")) {
+            return None;
+        }
+        let seconds = number(at + 1, 2)? * 3600 + number(at + 4, 2)? * 60;
+        if rest.starts_with('-') {
+            -seconds
+        } else {
+            seconds
+        }
+    };
+    // Howard Hinnant's `days_from_civil`, years counted from March.
+    let year = if month <= 2 { year - 1 } else { year };
+    let era = year.div_euclid(400);
+    let yoe = year.rem_euclid(400);
+    let doy = (153 * ((month + 9) % 12) + 2) / 5 + day - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let seconds = (era * 146_097 + doe - 719_468) * 86_400 + clock - offset;
+    Some((seconds, nanos))
+}
+
+/// `now` as RFC 3339 UTC with its fraction, to compare with a time the platform sent.
+pub(crate) fn rfc3339_precise(now: SystemTime) -> String {
+    let since = now.duration_since(UNIX_EPOCH).unwrap_or_default();
+    let whole = rfc3339(since.as_secs());
+    let whole = whole.trim_end_matches('Z');
+    format!("{whole}.{:09}Z", since.subsec_nanos())
+}
+
 /// Days since 1970-01-01 to (year, month, day); Howard Hinnant's `civil_from_days`.
 fn civil_from_days(days: u64) -> (u64, u64, u64) {
     let z = days + 719_468;
@@ -369,6 +429,32 @@ fn civil_from_days(days: u64) -> (u64, u64, u64) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn epoch_of_reads_offsets_and_fractions() {
+        for seconds in [0, 951_782_400, 1_796_822_399] {
+            let want = i64::try_from(seconds).ok().map(|s| (s, 0));
+            assert_eq!(epoch_of(&rfc3339(seconds)), want);
+        }
+        let noon = epoch_of("2027-01-01T12:00:00Z");
+        assert_eq!(epoch_of("2027-01-01T11:00:00-01:00"), noon);
+        let later = noon.map(|(s, _)| (s, 250_000_000));
+        assert_eq!(epoch_of("2027-01-01T13:30:00.25+01:30"), later);
+        let fine = noon.map(|(s, _)| (s, 999_999_999));
+        assert_eq!(epoch_of("2027-01-01t12:00:00.9999999999z"), fine);
+        // `SystemTime` counts in 100 ns steps on Windows.
+        let now = UNIX_EPOCH + Duration::new(86_399, 500);
+        assert_eq!(rfc3339_precise(now), "1970-01-01T23:59:59.000000500Z");
+        for not in [
+            "",
+            "tomorrow",
+            "2027-01-01T12:00:00",
+            "2027-01-01T12:00:00+0100",
+            "2027-01-01T12:00:00.Z",
+        ] {
+            assert_eq!(epoch_of(not), None, "{not}");
+        }
+    }
 
     #[test]
     fn rfc3339_formats_utc() {
