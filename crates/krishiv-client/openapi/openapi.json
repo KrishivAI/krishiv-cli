@@ -5,6 +5,47 @@
     "version": "v1"
   },
   "paths": {
+    "/api/v1/audit/actions": {
+      "get": {
+        "operationId": "list_audit_actions",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AuditActions"
+                }
+              }
+            },
+            "headers": {
+              "X-Request-Id": {
+                "schema": {
+                  "pattern": "^[0-9a-f]{32}$",
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "default": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "headers": {
+              "X-Request-Id": {
+                "schema": {
+                  "pattern": "^[0-9a-f]{32}$",
+                  "type": "string"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/v1/auth/device": {
       "post": {
         "operationId": "start_device_sign_in",
@@ -1060,6 +1101,1068 @@
         }
       }
     },
+    "/api/v1/w/{ws}/audit": {
+      "get": {
+        "operationId": "search_audit",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "ws",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "page_size",
+            "required": false,
+            "schema": {
+              "maximum": 1000,
+              "minimum": 1,
+              "type": "integer"
+            }
+          },
+          {
+            "in": "query",
+            "name": "page_token",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "principal",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "actor",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "action",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "object_kind",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "object_id",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "outcome",
+            "required": false,
+            "schema": {
+              "enum": [
+                "allowed",
+                "denied",
+                "failed"
+              ],
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "from",
+            "required": false,
+            "schema": {
+              "format": "date-time",
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "to",
+            "required": false,
+            "schema": {
+              "format": "date-time",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "properties": {
+                    "items": {
+                      "items": {
+                        "$ref": "#/components/schemas/AuditEntry"
+                      },
+                      "type": "array"
+                    },
+                    "next_page_token": {
+                      "$ref": "#/components/schemas/PageToken"
+                    }
+                  },
+                  "required": [
+                    "items"
+                  ],
+                  "type": "object"
+                }
+              }
+            },
+            "headers": {
+              "X-Request-Id": {
+                "schema": {
+                  "pattern": "^[0-9a-f]{32}$",
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "default": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "headers": {
+              "X-Request-Id": {
+                "schema": {
+                  "pattern": "^[0-9a-f]{32}$",
+                  "type": "string"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/w/{ws}/audit/{record}": {
+      "get": {
+        "operationId": "get_audit_record",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "ws",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "record",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AuditEntry"
+                }
+              }
+            },
+            "headers": {
+              "X-Request-Id": {
+                "schema": {
+                  "pattern": "^[0-9a-f]{32}$",
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "default": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "headers": {
+              "X-Request-Id": {
+                "schema": {
+                  "pattern": "^[0-9a-f]{32}$",
+                  "type": "string"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/w/{ws}/compute-sizes": {
+      "get": {
+        "operationId": "list_compute_sizes",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "ws",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ComputeSizeList"
+                }
+              }
+            },
+            "headers": {
+              "X-Request-Id": {
+                "schema": {
+                  "pattern": "^[0-9a-f]{32}$",
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "default": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "headers": {
+              "X-Request-Id": {
+                "schema": {
+                  "pattern": "^[0-9a-f]{32}$",
+                  "type": "string"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/w/{ws}/computes": {
+      "get": {
+        "operationId": "list_computes",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "ws",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "page_size",
+            "required": false,
+            "schema": {
+              "maximum": 1000,
+              "minimum": 1,
+              "type": "integer"
+            }
+          },
+          {
+            "in": "query",
+            "name": "page_token",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "kind",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "state",
+            "required": false,
+            "schema": {
+              "enum": [
+                "running",
+                "starting",
+                "queued",
+                "upgrading",
+                "stopping",
+                "failed_restarting",
+                "failed",
+                "stopped",
+                "unreachable"
+              ],
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "usable",
+            "required": false,
+            "schema": {
+              "enum": [
+                "1"
+              ],
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ComputeList"
+                }
+              }
+            },
+            "headers": {
+              "X-Request-Id": {
+                "schema": {
+                  "pattern": "^[0-9a-f]{32}$",
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "default": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "headers": {
+              "X-Request-Id": {
+                "schema": {
+                  "pattern": "^[0-9a-f]{32}$",
+                  "type": "string"
+                }
+              }
+            }
+          }
+        }
+      },
+      "post": {
+        "operationId": "create_compute",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "ws",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "header",
+            "name": "Idempotency-Key",
+            "required": false,
+            "schema": {
+              "maxLength": 255,
+              "minLength": 1,
+              "pattern": "^[!-~]{1,255}$",
+              "type": "string"
+            }
+          },
+          {
+            "in": "header",
+            "name": "X-Krishiv-Csrf",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ComputeCreate"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "201": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Compute"
+                }
+              }
+            },
+            "headers": {
+              "X-Request-Id": {
+                "schema": {
+                  "pattern": "^[0-9a-f]{32}$",
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "default": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "headers": {
+              "X-Request-Id": {
+                "schema": {
+                  "pattern": "^[0-9a-f]{32}$",
+                  "type": "string"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/w/{ws}/computes/{compute}": {
+      "get": {
+        "operationId": "get_compute",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "ws",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "compute",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Compute"
+                }
+              }
+            },
+            "headers": {
+              "ETag": {
+                "schema": {
+                  "type": "string"
+                }
+              },
+              "X-Request-Id": {
+                "schema": {
+                  "pattern": "^[0-9a-f]{32}$",
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "default": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "headers": {
+              "X-Request-Id": {
+                "schema": {
+                  "pattern": "^[0-9a-f]{32}$",
+                  "type": "string"
+                }
+              }
+            }
+          }
+        }
+      },
+      "patch": {
+        "operationId": "update_compute",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "ws",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "compute",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "header",
+            "name": "If-Match",
+            "required": false,
+            "schema": {
+              "pattern": "^[ \\t]*(\\*|(\"[0-9]{1,19}\"|W/[^,]*)([ \\t]*,[ \\t]*(\"[0-9]{1,19}\"|W/[^,]*))*)[ \\t]*$",
+              "type": "string"
+            }
+          },
+          {
+            "in": "header",
+            "name": "X-Krishiv-Csrf",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ComputePatch"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Compute"
+                }
+              }
+            },
+            "headers": {
+              "ETag": {
+                "schema": {
+                  "type": "string"
+                }
+              },
+              "X-Request-Id": {
+                "schema": {
+                  "pattern": "^[0-9a-f]{32}$",
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "default": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "headers": {
+              "X-Request-Id": {
+                "schema": {
+                  "pattern": "^[0-9a-f]{32}$",
+                  "type": "string"
+                }
+              }
+            }
+          }
+        }
+      },
+      "delete": {
+        "operationId": "delete_compute",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "ws",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "compute",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "header",
+            "name": "If-Match",
+            "required": false,
+            "schema": {
+              "pattern": "^[ \\t]*(\\*|(\"[0-9]{1,19}\"|W/[^,]*)([ \\t]*,[ \\t]*(\"[0-9]{1,19}\"|W/[^,]*))*)[ \\t]*$",
+              "type": "string"
+            }
+          },
+          {
+            "in": "header",
+            "name": "X-Krishiv-Csrf",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "204": {
+            "headers": {
+              "X-Request-Id": {
+                "schema": {
+                  "pattern": "^[0-9a-f]{32}$",
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "default": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "headers": {
+              "X-Request-Id": {
+                "schema": {
+                  "pattern": "^[0-9a-f]{32}$",
+                  "type": "string"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/w/{ws}/computes/{compute}:resize": {
+      "post": {
+        "operationId": "resize_compute",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "ws",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "compute",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "header",
+            "name": "Idempotency-Key",
+            "required": false,
+            "schema": {
+              "maxLength": 255,
+              "minLength": 1,
+              "pattern": "^[!-~]{1,255}$",
+              "type": "string"
+            }
+          },
+          {
+            "in": "header",
+            "name": "X-Krishiv-Csrf",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ComputeResize"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "202": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Operation"
+                }
+              }
+            },
+            "headers": {
+              "X-Request-Id": {
+                "schema": {
+                  "pattern": "^[0-9a-f]{32}$",
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "default": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "headers": {
+              "X-Request-Id": {
+                "schema": {
+                  "pattern": "^[0-9a-f]{32}$",
+                  "type": "string"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/w/{ws}/computes/{compute}:restart": {
+      "post": {
+        "operationId": "restart_compute",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "ws",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "compute",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "header",
+            "name": "Idempotency-Key",
+            "required": false,
+            "schema": {
+              "maxLength": 255,
+              "minLength": 1,
+              "pattern": "^[!-~]{1,255}$",
+              "type": "string"
+            }
+          },
+          {
+            "in": "header",
+            "name": "X-Krishiv-Csrf",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "202": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Operation"
+                }
+              }
+            },
+            "headers": {
+              "X-Request-Id": {
+                "schema": {
+                  "pattern": "^[0-9a-f]{32}$",
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "default": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "headers": {
+              "X-Request-Id": {
+                "schema": {
+                  "pattern": "^[0-9a-f]{32}$",
+                  "type": "string"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/w/{ws}/computes/{compute}:start": {
+      "post": {
+        "operationId": "start_compute",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "ws",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "compute",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "header",
+            "name": "Idempotency-Key",
+            "required": false,
+            "schema": {
+              "maxLength": 255,
+              "minLength": 1,
+              "pattern": "^[!-~]{1,255}$",
+              "type": "string"
+            }
+          },
+          {
+            "in": "header",
+            "name": "X-Krishiv-Csrf",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "202": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Operation"
+                }
+              }
+            },
+            "headers": {
+              "X-Request-Id": {
+                "schema": {
+                  "pattern": "^[0-9a-f]{32}$",
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "default": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "headers": {
+              "X-Request-Id": {
+                "schema": {
+                  "pattern": "^[0-9a-f]{32}$",
+                  "type": "string"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/w/{ws}/computes/{compute}:stop": {
+      "post": {
+        "operationId": "stop_compute",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "ws",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "compute",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "header",
+            "name": "Idempotency-Key",
+            "required": false,
+            "schema": {
+              "maxLength": 255,
+              "minLength": 1,
+              "pattern": "^[!-~]{1,255}$",
+              "type": "string"
+            }
+          },
+          {
+            "in": "header",
+            "name": "X-Krishiv-Csrf",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "202": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Operation"
+                }
+              }
+            },
+            "headers": {
+              "X-Request-Id": {
+                "schema": {
+                  "pattern": "^[0-9a-f]{32}$",
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "default": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "headers": {
+              "X-Request-Id": {
+                "schema": {
+                  "pattern": "^[0-9a-f]{32}$",
+                  "type": "string"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/v1/w/{ws}/operations/{op}": {
+      "get": {
+        "operationId": "get_operation",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "ws",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "op",
+            "required": true,
+            "schema": {
+              "pattern": "^op_[0-7][0-9a-hjkmnp-tv-z]{25}$",
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "wait_seconds",
+            "required": false,
+            "schema": {
+              "default": 0,
+              "maximum": 30,
+              "minimum": 0,
+              "type": "integer"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Operation"
+                }
+              }
+            },
+            "headers": {
+              "X-Request-Id": {
+                "schema": {
+                  "pattern": "^[0-9a-f]{32}$",
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "default": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "headers": {
+              "X-Request-Id": {
+                "schema": {
+                  "pattern": "^[0-9a-f]{32}$",
+                  "type": "string"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/v1/w/{ws}/proposals": {
       "get": {
         "operationId": "list_proposals",
@@ -1788,6 +2891,882 @@
           }
         ]
       },
+      "AuditActionInfo": {
+        "properties": {
+          "action": {
+            "type": "string"
+          },
+          "audited_read": {
+            "type": "boolean"
+          },
+          "changes": {
+            "items": {
+              "$ref": "#/components/schemas/AuditFieldInfo"
+            },
+            "type": "array"
+          },
+          "operations": {
+            "items": {
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "resource": {
+            "type": "string"
+          },
+          "verb": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "action",
+          "resource",
+          "verb",
+          "operations",
+          "audited_read",
+          "changes"
+        ],
+        "type": "object"
+      },
+      "AuditActions": {
+        "properties": {
+          "actions": {
+            "items": {
+              "$ref": "#/components/schemas/AuditActionInfo"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "actions"
+        ],
+        "type": "object"
+      },
+      "AuditChange": {
+        "properties": {
+          "field": {
+            "type": "string"
+          },
+          "from": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "to": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "field"
+        ],
+        "type": "object"
+      },
+      "AuditEntry": {
+        "properties": {
+          "action": {
+            "type": "string"
+          },
+          "actor": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/AuditParty"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "at": {
+            "type": "string"
+          },
+          "chain": {},
+          "changes": {
+            "items": {
+              "$ref": "#/components/schemas/AuditChange"
+            },
+            "type": "array"
+          },
+          "client": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "client_ip": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "compute_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "details": {},
+          "id": {
+            "type": "string"
+          },
+          "object": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/AuditObject"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "on_behalf_of": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "outcome": {
+            "type": "string"
+          },
+          "principal": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/AuditParty"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "privilege": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "query_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "reason_class": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "repeat_count": {
+            "format": "int64",
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "source": {
+            "type": "string"
+          },
+          "support_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "token_id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "user_agent": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "id",
+          "at",
+          "source",
+          "action",
+          "outcome",
+          "changes",
+          "details"
+        ],
+        "type": "object"
+      },
+      "AuditFieldInfo": {
+        "properties": {
+          "name": {
+            "type": "string"
+          },
+          "secret": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "name",
+          "secret"
+        ],
+        "type": "object"
+      },
+      "AuditObject": {
+        "properties": {
+          "id": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "kind": {
+            "type": "string"
+          },
+          "name": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "kind"
+        ],
+        "type": "object"
+      },
+      "AuditParty": {
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "kind": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "name": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "id"
+        ],
+        "type": "object"
+      },
+      "AutoBounds": {
+        "additionalProperties": false,
+        "properties": {
+          "concurrency_max": {
+            "format": "int32",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "concurrency_min": {
+            "format": "int32",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "idle_timeout_max_s": {
+            "format": "int32",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "idle_timeout_min_s": {
+            "format": "int32",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          }
+        },
+        "type": "object"
+      },
+      "Compute": {
+        "properties": {
+          "auto": {
+            "$ref": "#/components/schemas/AutoBounds"
+          },
+          "backend": {
+            "type": "string"
+          },
+          "created_at": {
+            "type": "string"
+          },
+          "effective": {
+            "$ref": "#/components/schemas/Effective"
+          },
+          "endpoints": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/Endpoints"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "endpoints_note": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/EndpointsNote"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "enforcement": {
+            "$ref": "#/components/schemas/LimitEnforcement"
+          },
+          "engine_setting": {
+            "type": "string"
+          },
+          "engine_version": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "floor_replace": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/FloorReplace"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "generation": {
+            "format": "int64",
+            "type": "integer"
+          },
+          "health_reason": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "id": {
+            "type": "string"
+          },
+          "idle_stop_at": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "idle_timeout": {
+            "format": "int32",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "kind": {
+            "type": "string"
+          },
+          "last_failure": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/LastFailure"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "limits": {
+            "$ref": "#/components/schemas/ComputeLimits"
+          },
+          "mode": {
+            "$ref": "#/components/schemas/ComputeMode"
+          },
+          "name": {
+            "type": "string"
+          },
+          "owner_principal": {
+            "$ref": "#/components/schemas/ComputePrincipal"
+          },
+          "pinned": {
+            "items": {
+              "$ref": "#/components/schemas/PinnedField"
+            },
+            "type": "array"
+          },
+          "privileges": {
+            "items": {
+              "$ref": "#/components/schemas/Privilege"
+            },
+            "type": "array"
+          },
+          "profile": {
+            "type": "string"
+          },
+          "queued_queries": {
+            "format": "int64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "running_queries": {
+            "format": "int64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "running_since": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "size": {
+            "type": "string"
+          },
+          "spark_version": {
+            "type": "string"
+          },
+          "start_refusal": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "state": {
+            "type": "string"
+          },
+          "statements": {
+            "$ref": "#/components/schemas/StatementsCapability"
+          },
+          "trust_stale": {
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
+          "trusts_install_root": {
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
+          "wake": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "workload": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "id",
+          "name",
+          "kind",
+          "size",
+          "profile",
+          "backend",
+          "state",
+          "privileges",
+          "statements",
+          "engine_setting",
+          "spark_version",
+          "limits",
+          "mode",
+          "auto",
+          "pinned",
+          "effective",
+          "enforcement",
+          "generation",
+          "created_at",
+          "owner_principal"
+        ],
+        "type": "object"
+      },
+      "ComputeCreate": {
+        "additionalProperties": false,
+        "properties": {
+          "auto": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/AutoBounds"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "backend": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "engine_setting": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "flight_sql_url": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "idle_timeout": {
+            "format": "int32",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "kind": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "limits": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/ComputeLimits"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "mode": {
+            "oneOf": [
+              {
+                "enum": [
+                  "auto",
+                  "fixed"
+                ],
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "name": {
+            "type": "string"
+          },
+          "profile": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "size": {
+            "type": "string"
+          },
+          "trusts_install_root": {
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
+          "url": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "name",
+          "size"
+        ],
+        "type": "object"
+      },
+      "ComputeLimits": {
+        "additionalProperties": false,
+        "properties": {
+          "concurrency": {
+            "format": "int32",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "max_queued": {
+            "format": "int32",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "max_queued_time_s": {
+            "format": "int32",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "memory_per_query_bytes": {
+            "format": "int64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "result_bytes": {
+            "format": "int64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "scan_bytes": {
+            "format": "int64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "time_limit_seconds": {
+            "format": "int32",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          }
+        },
+        "type": "object"
+      },
+      "ComputeList": {
+        "properties": {
+          "items": {
+            "items": {
+              "$ref": "#/components/schemas/Compute"
+            },
+            "type": "array"
+          },
+          "next_page_token": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "items"
+        ],
+        "type": "object"
+      },
+      "ComputeMode": {
+        "anyOf": [
+          {
+            "enum": [
+              "auto",
+              "fixed"
+            ],
+            "type": "string"
+          },
+          {
+            "type": "string"
+          }
+        ]
+      },
+      "ComputePatch": {
+        "additionalProperties": false,
+        "properties": {
+          "auto": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/AutoBounds"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "engine_setting": {
+            "type": "string"
+          },
+          "flight_sql_url": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "idle_timeout": {
+            "format": "int32",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "limits": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/ComputeLimits"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "mode": {
+            "enum": [
+              "auto",
+              "fixed"
+            ],
+            "type": "string"
+          },
+          "pinned": {
+            "items": {
+              "enum": [
+                "idle_timeout",
+                "concurrency"
+              ],
+              "type": "string"
+            },
+            "type": "array"
+          },
+          "profile": {
+            "type": "string"
+          },
+          "trusts_install_root": {
+            "type": "boolean"
+          },
+          "url": {
+            "type": "string"
+          }
+        },
+        "type": "object"
+      },
+      "ComputePrincipal": {
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "kind": {
+            "type": "string"
+          },
+          "name": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "kind",
+          "id",
+          "name"
+        ],
+        "type": "object"
+      },
+      "ComputeResize": {
+        "additionalProperties": false,
+        "properties": {
+          "size": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "size"
+        ],
+        "type": "object"
+      },
+      "ComputeSize": {
+        "properties": {
+          "available": {
+            "type": "boolean"
+          },
+          "cpu": {
+            "format": "int32",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "credits_per_hour": {
+            "format": "int32",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "local_disk_bytes": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "machines": {
+            "format": "int32",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "memory_bytes": {
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "name": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "name",
+          "cpu",
+          "memory_bytes",
+          "local_disk_bytes",
+          "machines",
+          "available"
+        ],
+        "type": "object"
+      },
+      "ComputeSizeList": {
+        "properties": {
+          "items": {
+            "items": {
+              "$ref": "#/components/schemas/ComputeSize"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "items"
+        ],
+        "type": "object"
+      },
       "CreateAgent": {
         "additionalProperties": false,
         "properties": {
@@ -1870,6 +3849,100 @@
           "client_name"
         ],
         "type": "object"
+      },
+      "Effective": {
+        "properties": {
+          "concurrency": {
+            "format": "int32",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "idle_timeout": {
+            "format": "int32",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          }
+        },
+        "type": "object"
+      },
+      "Endpoints": {
+        "properties": {
+          "flight_sql": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "port": {
+            "format": "int32",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "spark_connect": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "statements": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "tls_root": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/TlsRoot"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        },
+        "type": "object"
+      },
+      "EndpointsNote": {
+        "anyOf": [
+          {
+            "enum": [
+              "not_published",
+              "loopback_only",
+              "no_client_address",
+              "not_registered"
+            ],
+            "type": "string"
+          },
+          {
+            "type": "string"
+          }
+        ]
+      },
+      "Enforcement": {
+        "anyOf": [
+          {
+            "enum": [
+              "locked",
+              "session_default",
+              "pending",
+              "not_applicable"
+            ],
+            "type": "string"
+          },
+          {
+            "type": "string"
+          }
+        ]
       },
       "ErrorBody": {
         "properties": {
@@ -1969,10 +4042,28 @@
         ],
         "type": "object"
       },
+      "FloorReplace": {
+        "properties": {
+          "engine_setting": {
+            "type": "string"
+          },
+          "last_failure": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "engine_setting"
+        ],
+        "type": "object"
+      },
       "GrantType": {
         "enum": [
           "device_code",
-          "authorization_code"
+          "authorization_code",
+          "urn:ietf:params:oauth:grant-type:token-exchange"
         ],
         "type": "string"
       },
@@ -1986,6 +4077,12 @@
             "minimum": 0,
             "type": "integer"
           },
+          "issued_token_type": {
+            "type": "string"
+          },
+          "scope": {
+            "type": "string"
+          },
           "token_type": {
             "type": "string"
           }
@@ -1995,6 +4092,72 @@
           "token_type",
           "expires_in"
         ],
+        "type": "object"
+      },
+      "LastFailure": {
+        "properties": {
+          "at": {
+            "type": "string"
+          },
+          "message": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "reason": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "reason",
+          "at"
+        ],
+        "type": "object"
+      },
+      "LimitEnforcement": {
+        "properties": {
+          "concurrency": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/Enforcement"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "max_queued": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/Enforcement"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "memory_per_query_bytes": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/Enforcement"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "time_limit_seconds": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/Enforcement"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        },
         "type": "object"
       },
       "Me": {
@@ -2056,8 +4219,83 @@
           }
         ]
       },
+      "Operation": {
+        "properties": {
+          "created_at": {
+            "format": "date-time",
+            "type": "string"
+          },
+          "error": {},
+          "finished_at": {
+            "format": "date-time",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "id": {
+            "$ref": "#/components/schemas/OperationId"
+          },
+          "kind": {
+            "type": "string"
+          },
+          "progress": {},
+          "result": {
+            "$ref": "#/components/schemas/ResourceRef"
+          },
+          "state": {
+            "$ref": "#/components/schemas/OperationState"
+          },
+          "target": {
+            "$ref": "#/components/schemas/ResourceRef"
+          }
+        },
+        "required": [
+          "id",
+          "kind",
+          "state",
+          "target",
+          "created_at"
+        ],
+        "type": "object"
+      },
+      "OperationId": {
+        "pattern": "^op_[0-7][0-9a-hjkmnp-tv-z]{25}$",
+        "type": "string"
+      },
+      "OperationState": {
+        "anyOf": [
+          {
+            "enum": [
+              "pending",
+              "running",
+              "succeeded",
+              "failed",
+              "cancelled"
+            ],
+            "type": "string"
+          },
+          {
+            "type": "string"
+          }
+        ]
+      },
       "PageToken": {
         "type": "string"
+      },
+      "PinnedField": {
+        "anyOf": [
+          {
+            "enum": [
+              "idle_timeout",
+              "concurrency"
+            ],
+            "type": "string"
+          },
+          {
+            "type": "string"
+          }
+        ]
       },
       "PrincipalKind": {
         "anyOf": [
@@ -2092,6 +4330,21 @@
           "id"
         ],
         "type": "object"
+      },
+      "Privilege": {
+        "anyOf": [
+          {
+            "enum": [
+              "USE",
+              "RUN",
+              "MANAGE"
+            ],
+            "type": "string"
+          },
+          {
+            "type": "string"
+          }
+        ]
       },
       "Proposal": {
         "properties": {
@@ -2279,6 +4532,71 @@
             "type": "string"
           }
         ]
+      },
+      "ResourceRef": {
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "type": {
+            "anyOf": [
+              {
+                "enum": [
+                  "organization",
+                  "workspace",
+                  "operation",
+                  "person",
+                  "service principal",
+                  "team",
+                  "session",
+                  "token",
+                  "credential",
+                  "agent credential",
+                  "MCP client",
+                  "proposal",
+                  "context item",
+                  "oidc provider",
+                  "grant",
+                  "job",
+                  "job trigger",
+                  "run",
+                  "catalog",
+                  "table",
+                  "volume",
+                  "file",
+                  "file write handle",
+                  "webhook",
+                  "statement",
+                  "compute",
+                  "budget",
+                  "saved query",
+                  "dashboard",
+                  "alert",
+                  "sandbox",
+                  "project deployment",
+                  "notebook session",
+                  "kernel",
+                  "project plan",
+                  "branch",
+                  "trust rule",
+                  "tag",
+                  "tag assignment",
+                  "compute policy",
+                  "tag policy"
+                ],
+                "type": "string"
+              },
+              {
+                "type": "string"
+              }
+            ]
+          }
+        },
+        "required": [
+          "type",
+          "id"
+        ],
+        "type": "object"
       },
       "ResultColumn": {
         "properties": {
@@ -2505,6 +4823,44 @@
         ],
         "type": "object"
       },
+      "StatementsCapability": {
+        "properties": {
+          "available": {
+            "type": "boolean"
+          },
+          "reason": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/StatementsUnavailable"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        },
+        "required": [
+          "available"
+        ],
+        "type": "object"
+      },
+      "StatementsUnavailable": {
+        "anyOf": [
+          {
+            "enum": [
+              "no_member",
+              "engine_has_no_statements",
+              "engine_lacks_compute_audience",
+              "job_compute",
+              "registered"
+            ],
+            "type": "string"
+          },
+          {
+            "type": "string"
+          }
+        ]
+      },
       "SupportId": {
         "pattern": "^[0-9a-f]{32}$",
         "type": "string"
@@ -2533,9 +4889,33 @@
           }
         ]
       },
+      "TlsRoot": {
+        "anyOf": [
+          {
+            "enum": [
+              "public",
+              "platform",
+              "admin"
+            ],
+            "type": "string"
+          },
+          {
+            "type": "string"
+          }
+        ]
+      },
       "TokenRequest": {
         "additionalProperties": false,
         "properties": {
+          "actor_token": {
+            "$ref": "#/components/schemas/Secret"
+          },
+          "audience": {
+            "type": "string"
+          },
+          "client_id": {
+            "type": "string"
+          },
           "code": {
             "$ref": "#/components/schemas/Secret"
           },
@@ -2549,6 +4929,18 @@
             "$ref": "#/components/schemas/GrantType"
           },
           "redirect_uri": {
+            "type": "string"
+          },
+          "requested_token_type": {
+            "type": "string"
+          },
+          "scope": {
+            "type": "string"
+          },
+          "subject_token": {
+            "$ref": "#/components/schemas/Secret"
+          },
+          "subject_token_type": {
             "type": "string"
           }
         },

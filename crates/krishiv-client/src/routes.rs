@@ -12,7 +12,7 @@ use crate::sql::{answer, idempotency_key, read, segment, workspace_id};
 use crate::token_store::StoreEnv;
 
 /// The most pages of one list the client reads.
-const MAX_PAGES: usize = 100;
+pub(crate) const MAX_PAGES: usize = 100;
 
 /// A platform and the token to use on it.
 pub(crate) struct Routes {
@@ -90,6 +90,15 @@ impl Routes {
             bytes.as_deref(),
             &[("Idempotency-Key", &key)],
         )?;
+        answer(&self.client, &resp)
+    }
+
+    /// `PATCH path` with `body`.
+    pub(crate) fn patch(&self, path: &str, body: &Value) -> Result<Value, PlatformError> {
+        let bytes = body.to_string().into_bytes();
+        let resp = self
+            .client
+            .send("PATCH", path, Some(&self.token), Some(&bytes))?;
         answer(&self.client, &resp)
     }
 

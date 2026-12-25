@@ -371,6 +371,215 @@ const CALLS: &[Call] = &[
         page: false,
         query: &[],
     },
+    Call {
+        path: "/api/v1/w/{ws}/computes",
+        method: "get",
+        request: None,
+        answer: Some((
+            "Compute",
+            &[
+                "name",
+                "state",
+                "size",
+                "kind",
+                "profile",
+                "idle_timeout",
+                "owner_principal",
+            ],
+        )),
+        page: true,
+        query: &[],
+    },
+    Call {
+        path: "/api/v1/w/{ws}/computes",
+        method: "post",
+        request: Some((
+            "ComputeCreate",
+            &[
+                "name",
+                "size",
+                "kind",
+                "profile",
+                "idle_timeout",
+                "engine_setting",
+            ],
+        )),
+        answer: Some(("Compute", &["name", "size", "state"])),
+        page: false,
+        query: &[],
+    },
+    Call {
+        path: "/api/v1/w/{ws}/computes/{compute}",
+        method: "get",
+        request: None,
+        answer: Some((
+            "Compute",
+            &[
+                "id",
+                "name",
+                "kind",
+                "size",
+                "profile",
+                "state",
+                "engine_setting",
+                "engine_version",
+                "spark_version",
+                "idle_timeout",
+                "owner_principal",
+                "endpoints",
+                "last_failure",
+                "start_refusal",
+                "health_reason",
+                "created_at",
+            ],
+        )),
+        page: false,
+        query: &[],
+    },
+    Call {
+        path: "/api/v1/w/{ws}/computes/{compute}",
+        method: "patch",
+        request: Some((
+            "ComputePatch",
+            &["profile", "idle_timeout", "engine_setting"],
+        )),
+        answer: Some((
+            "Compute",
+            &[
+                "id",
+                "name",
+                "kind",
+                "size",
+                "profile",
+                "state",
+                "engine_setting",
+                "engine_version",
+                "spark_version",
+                "idle_timeout",
+                "owner_principal",
+                "endpoints",
+                "last_failure",
+                "start_refusal",
+                "health_reason",
+                "created_at",
+            ],
+        )),
+        page: false,
+        query: &[],
+    },
+    Call {
+        path: "/api/v1/w/{ws}/computes/{compute}",
+        method: "delete",
+        request: None,
+        answer: None,
+        page: false,
+        query: &[],
+    },
+    Call {
+        path: "/api/v1/w/{ws}/computes/{compute}:start",
+        method: "post",
+        request: None,
+        answer: Some(("Operation", &["id", "state", "error"])),
+        page: false,
+        query: &[],
+    },
+    Call {
+        path: "/api/v1/w/{ws}/computes/{compute}:stop",
+        method: "post",
+        request: None,
+        answer: Some(("Operation", &["id", "state", "error"])),
+        page: false,
+        query: &[],
+    },
+    Call {
+        path: "/api/v1/w/{ws}/computes/{compute}:restart",
+        method: "post",
+        request: None,
+        answer: Some(("Operation", &["id", "state", "error"])),
+        page: false,
+        query: &[],
+    },
+    Call {
+        path: "/api/v1/w/{ws}/computes/{compute}:resize",
+        method: "post",
+        request: Some(("ComputeResize", &["size"])),
+        answer: Some(("Operation", &["id", "state", "error"])),
+        page: false,
+        query: &[],
+    },
+    Call {
+        path: "/api/v1/w/{ws}/compute-sizes",
+        method: "get",
+        request: None,
+        answer: Some(("ComputeSizeList", &["items"])),
+        page: false,
+        query: &[],
+    },
+    Call {
+        path: "/api/v1/w/{ws}/operations/{op}",
+        method: "get",
+        request: None,
+        answer: Some(("Operation", &["id", "state", "error"])),
+        page: false,
+        query: &["wait_seconds"],
+    },
+    Call {
+        path: "/api/v1/w/{ws}/audit",
+        method: "get",
+        request: None,
+        answer: Some((
+            "AuditEntry",
+            &[
+                "id",
+                "at",
+                "action",
+                "outcome",
+                "principal",
+                "actor",
+                "object",
+            ],
+        )),
+        page: true,
+        query: &["principal", "actor", "action", "outcome", "from", "to"],
+    },
+    Call {
+        path: "/api/v1/w/{ws}/audit/{record}",
+        method: "get",
+        request: None,
+        answer: Some((
+            "AuditEntry",
+            &[
+                "id",
+                "at",
+                "source",
+                "action",
+                "outcome",
+                "reason_class",
+                "principal",
+                "actor",
+                "object",
+                "changes",
+                "client",
+                "client_ip",
+                "compute_id",
+                "query_id",
+                "support_id",
+                "privilege",
+                "repeat_count",
+                "details",
+            ],
+        )),
+        page: false,
+        query: &[],
+    },
+    Call {
+        path: "/api/v1/audit/actions",
+        method: "get",
+        request: None,
+        answer: Some(("AuditActions", &["actions"])),
+        page: false,
+        query: &[],
+    },
 ];
 
 /// The fields of an error answer the client reads (`{"error": {...}}`).
@@ -441,13 +650,15 @@ fn every_call_matches_the_pinned_document() {
             );
         }
         if let Some((name, read)) = call.answer {
-            let status = if op["responses"]["200"].is_object() {
-                "200"
-            } else {
-                "201"
-            };
+            let status = ["200", "201", "202"]
+                .into_iter()
+                .find(|status| op["responses"][status].is_object())
+                .unwrap_or_else(|| panic!("{} answers no 200, 201 or 202", call.path));
             let mut schema = &op["responses"][status]["content"]["application/json"]["schema"];
             if call.page {
+                if let Some(page) = schema_ref(schema) {
+                    schema = &doc["components"]["schemas"][page];
+                }
                 assert!(
                     schema["properties"]["next_page_token"].is_object(),
                     "{} answers a page",

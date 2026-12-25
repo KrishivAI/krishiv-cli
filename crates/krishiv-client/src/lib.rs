@@ -22,6 +22,12 @@ pub(crate) mod agent;
 #[cfg(feature = "commands")]
 pub(crate) mod approvals;
 #[cfg(feature = "commands")]
+pub(crate) mod audit;
+#[cfg(feature = "commands")]
+pub(crate) mod compute;
+#[cfg(feature = "commands")]
+pub(crate) mod duration;
+#[cfg(feature = "commands")]
 pub(crate) mod login;
 #[cfg(feature = "commands")]
 pub(crate) mod mcp;
@@ -47,6 +53,8 @@ pub mod commands {
     pub use crate::account::{LogoutArgs, WhoamiArgs, run_logout, run_whoami};
     pub use crate::agent::{AgentArgs, run_agent};
     pub use crate::approvals::{ApprovalsArgs, run_approvals};
+    pub use crate::audit::{AuditArgs, run_audit};
+    pub use crate::compute::{ComputeArgs, run_compute};
     pub use crate::login::{LoginArgs, run_login};
     pub use crate::mcp::{McpArgs, run_mcp};
     pub use crate::platform::{InitArgs, PlatformArgs, PlatformCommand, SetupArgs, run_platform};

@@ -51,6 +51,8 @@ pub(crate) struct Request {
     pub(crate) path: String,
     /// The Bearer token, if any.
     pub(crate) bearer: Option<String>,
+    /// The `Idempotency-Key`, if any.
+    pub(crate) idempotency_key: Option<String>,
     /// The body as text.
     pub(crate) body: String,
 }
@@ -127,6 +129,7 @@ fn read_request(s: &mut impl Read) -> Request {
     let path = first.next().unwrap_or_default().to_owned();
     let mut len = 0;
     let mut bearer = None;
+    let mut idempotency_key = None;
     for line in lines {
         let Some((name, value)) = line.split_once(':') else {
             continue;
@@ -136,6 +139,7 @@ fn read_request(s: &mut impl Read) -> Request {
             "authorization" => {
                 bearer = value.trim().strip_prefix("Bearer ").map(str::to_owned);
             }
+            "idempotency-key" => idempotency_key = Some(value.trim().to_owned()),
             _ => {}
         }
     }
@@ -148,6 +152,7 @@ fn read_request(s: &mut impl Read) -> Request {
         method,
         path,
         bearer,
+        idempotency_key,
         body: String::from_utf8_lossy(&got[end + 4..end + 4 + len]).into_owned(),
     }
 }
