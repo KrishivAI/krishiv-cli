@@ -426,7 +426,7 @@ impl Run<'_> {
 }
 
 /// Whether nothing more happens to `op`. A state this version does not know counts as going on.
-fn ended(op: &Value) -> bool {
+pub(crate) fn ended(op: &Value) -> bool {
     matches!(
         op.get("state").and_then(Value::as_str),
         Some("succeeded" | "failed" | "cancelled")

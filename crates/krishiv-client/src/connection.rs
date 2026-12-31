@@ -6,7 +6,7 @@ use std::io::{IsTerminal, Write};
 use serde_json::{Map, Value, json};
 
 use crate::api::{self, PlatformError};
-use crate::compute::{Run, why};
+use crate::compute::{Run, ended, why};
 use crate::duration::seconds;
 use crate::password::{Ask, Terminal};
 use crate::routes::{Routes, table, text};
@@ -540,6 +540,16 @@ impl Place {
             .post_if(&format!("{path}:rotate"), &json!({"value": value}), version)?;
         let shared: Vec<Value> = begun["shared_with"].as_array().cloned().unwrap_or_default();
         let others = begun["shared_with_others"].as_u64().unwrap_or(0);
+        // Ctrl-C ends the command at once and not the rotation, so its operation is named before the wait. A script that
+        // asked for JSON finds nothing but the error on standard error.
+        if !ended(&begun) && (!self.json || io.ask.terminal) {
+            let _ = writeln!(
+                io.ask.prompt,
+                "{} goes on as operation {} if this command is stopped",
+                run.what,
+                text(&begun, "id")
+            );
+        }
         let mut op = match run.wait(begun.clone(), wait.timeout, io.out) {
             Ok(op) => op,
             Err(e) => {
@@ -1002,7 +1012,8 @@ mod tests {
         assert_eq!(did.body(1), json!({"value": "n3w"}));
         assert_eq!(
             did.prompt,
-            "New password of app at db.example.com:5432 (connection shop): \n"
+            "New password of app at db.example.com:5432 (connection shop): \n\
+             rotation of shop goes on as operation op_1 if this command is stopped\n"
         );
         assert!(
             did.out.contains("untested: shop_copy, 2 that"),
@@ -1059,6 +1070,13 @@ mod tests {
                     replies,
                 );
                 assert_ne!(did.code, 0);
+                // Named before the wait, for one who stops the command.
+                assert_eq!(
+                    did.prompt.contains("goes on as operation op_1"),
+                    flag.is_empty(),
+                    "{}",
+                    did.prompt
+                );
                 if flag.is_empty() {
                     assert!(
                         did.out

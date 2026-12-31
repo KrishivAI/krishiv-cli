@@ -42,13 +42,14 @@ impl Ask<'_> {
     }
 
     /// The password: what is on standard input when `from_stdin`, else what is typed after `question`. One line end
-    /// after it is not part of it.
+    /// after it is not part of it. A person at the terminal is asked in both cases, so that it is never shown.
     pub(crate) fn password(
         &mut self,
         question: &str,
         from_stdin: bool,
     ) -> Result<String, PlatformError> {
         self.ready(from_stdin)?;
+        let from_stdin = from_stdin && !self.terminal;
         let mut bytes = Vec::new();
         let read = if from_stdin {
             // One byte more than the longest, and a line end: enough to tell that it is too long.
@@ -56,7 +57,7 @@ impl Ask<'_> {
         } else {
             self.echo.off().map_err(|e| {
                 PlatformError::Usage(format!(
-                    "cannot hide what is typed here ({e}): add --password-stdin and write the password to standard \
+                    "cannot hide what is typed here ({e}): add --password-stdin and pipe the password to standard \
                      input"
                 ))
             })?;
@@ -270,6 +271,15 @@ mod tests {
         assert_eq!(answer.unwrap(), " se cret ");
         assert_eq!(prompt, "Password: \n");
         assert_eq!(echo, ["off", "on"]);
+        // `--password-stdin` with nothing piped to it: what is typed is hidden all the same.
+        assert_eq!(
+            ask(b"secret\nmore", true, true, false),
+            (
+                Ok("secret".to_owned()),
+                "Password: \n".to_owned(),
+                vec!["off", "on"]
+            )
+        );
         // The echo comes back when nothing was typed.
         let (answer, _, echo) = ask(b"", true, false, false);
         assert_eq!(answer.unwrap_err().0, 2);
