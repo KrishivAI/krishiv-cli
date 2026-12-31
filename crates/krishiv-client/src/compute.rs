@@ -346,56 +346,25 @@ pub(crate) fn compute(
 }
 
 /// One action the platform carries out in the background.
-struct Run<'a> {
-    s: &'a Routes,
+pub(crate) struct Run<'a> {
+    pub(crate) s: &'a Routes,
     /// The workspace's path.
-    ws: &'a str,
+    pub(crate) ws: &'a str,
     /// The action, such as `start etl`.
-    what: String,
+    pub(crate) what: String,
     /// Whether to say what is being waited for.
-    progress: bool,
-    json: bool,
+    pub(crate) progress: bool,
+    pub(crate) json: bool,
 }
 
 impl Run<'_> {
     /// Waits for `op` as `wait` asks and reports how it ended.
     fn finish(&self, mut op: Value, wait: &Wait, out: &mut dyn Write) -> Result<(), PlatformError> {
-        let id = op
-            .get("id")
-            .and_then(Value::as_str)
-            .ok_or_else(|| api::missing("compute action", "id"))?
-            .to_owned();
-        let shown = api::clean(&id);
-        let what = &self.what;
         if !wait.no_wait {
-            let began = Instant::now();
-            let limit = Duration::from_secs(wait.timeout);
-            let mut said = false;
-            while !ended(&op) {
-                let left = limit.saturating_sub(began.elapsed());
-                if left.is_zero() {
-                    return Err(PlatformError::Other(format!(
-                        "{what} has not ended after {}; it goes on as operation {shown}",
-                        short(wait.timeout)
-                    )));
-                }
-                if self.progress && !said {
-                    let _ = writeln!(out, "waiting for {what} ({shown})");
-                    let _ = out.flush();
-                    said = true;
-                }
-                let asked = Instant::now();
-                op = self.s.get(&format!(
-                    "{}/operations/{}?wait_seconds={}",
-                    self.ws,
-                    segment(&id),
-                    left.as_secs().clamp(1, POLL_SECONDS)
-                ))?;
-                if !ended(&op) && asked.elapsed() < POLL_GAP {
-                    std::thread::sleep(POLL_GAP.min(left));
-                }
-            }
+            op = self.wait(op, wait.timeout, out)?;
         }
+        let shown = text(&op, "id");
+        let what = &self.what;
         let state = text(&op, "state");
         if matches!(state.as_str(), "failed" | "cancelled") {
             return Err(PlatformError::Other(why(what, &state, &shown, &op)));
@@ -406,6 +375,50 @@ impl Run<'_> {
             let _ = writeln!(out, "{what}: {state} ({shown})");
         }
         Ok(())
+    }
+
+    /// `op` once it has ended, for at most `timeout` seconds.
+    pub(crate) fn wait(
+        &self,
+        mut op: Value,
+        timeout: u64,
+        out: &mut dyn Write,
+    ) -> Result<Value, PlatformError> {
+        let id = op
+            .get("id")
+            .and_then(Value::as_str)
+            .ok_or_else(|| api::missing(&self.what, "id"))?
+            .to_owned();
+        let shown = api::clean(&id);
+        let what = &self.what;
+        let began = Instant::now();
+        let limit = Duration::from_secs(timeout);
+        let mut said = false;
+        while !ended(&op) {
+            let left = limit.saturating_sub(began.elapsed());
+            if left.is_zero() {
+                return Err(PlatformError::Other(format!(
+                    "{what} has not ended after {}; it goes on as operation {shown}",
+                    short(timeout)
+                )));
+            }
+            if self.progress && !said {
+                let _ = writeln!(out, "waiting for {what} ({shown})");
+                let _ = out.flush();
+                said = true;
+            }
+            let asked = Instant::now();
+            op = self.s.get(&format!(
+                "{}/operations/{}?wait_seconds={}",
+                self.ws,
+                segment(&id),
+                left.as_secs().clamp(1, POLL_SECONDS)
+            ))?;
+            if !ended(&op) && asked.elapsed() < POLL_GAP {
+                std::thread::sleep(POLL_GAP.min(left));
+            }
+        }
+        Ok(op)
     }
 }
 
@@ -418,7 +431,7 @@ fn ended(op: &Value) -> bool {
 }
 
 /// Why `what` did not succeed.
-fn why(what: &str, state: &str, id: &str, op: &Value) -> String {
+pub(crate) fn why(what: &str, state: &str, id: &str, op: &Value) -> String {
     let how = if state == "cancelled" {
         "was cancelled"
     } else {

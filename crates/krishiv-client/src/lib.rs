@@ -26,11 +26,15 @@ pub(crate) mod audit;
 #[cfg(feature = "commands")]
 pub(crate) mod compute;
 #[cfg(feature = "commands")]
+pub(crate) mod connection;
+#[cfg(feature = "commands")]
 pub(crate) mod duration;
 #[cfg(feature = "commands")]
 pub(crate) mod login;
 #[cfg(feature = "commands")]
 pub(crate) mod mcp;
+#[cfg(feature = "commands")]
+pub(crate) mod password;
 #[cfg(feature = "commands")]
 pub(crate) mod platform;
 #[cfg(feature = "commands")]
@@ -55,6 +59,7 @@ pub mod commands {
     pub use crate::approvals::{ApprovalsArgs, run_approvals};
     pub use crate::audit::{AuditArgs, run_audit};
     pub use crate::compute::{ComputeArgs, run_compute};
+    pub use crate::connection::{ConnectionArgs, run_connection};
     pub use crate::login::{LoginArgs, run_login};
     pub use crate::mcp::{McpArgs, run_mcp};
     pub use crate::platform::{InitArgs, PlatformArgs, PlatformCommand, SetupArgs, run_platform};

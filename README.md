@@ -29,13 +29,19 @@ krishiv approvals -w prod                    # changes agents proposed (--state 
 
 krishiv compute create etl -w prod --size M --idle-timeout 15m   # `compute sizes` lists the sizes
 krishiv compute start etl -w prod            # waits until it runs; also: stop, restart, resize, edit, delete, list, show
+krishiv connection create shop -w prod --host db.example.com --database shop --user app \
+  --new-secret main.ops.shop_password        # asks for the password and stores it as this secret
+krishiv connection test shop -w prod         # each check and its result; also: list
+krishiv connection rotate shop -w prod       # asks for the user's new password; saved only when a test with it passed
 krishiv audit search -w prod --action compute. --since 7d   # newest first; also: show, actions
 ```
 
 `approvals accept` shows the change and asks first. It needs `--yes` when there is no terminal to ask at.
 `compute start`, `stop`, `restart` and `resize` wait up to 10 minutes (`--timeout 30m`, or `--no-wait`). `compute delete`
-asks first; without a terminal it needs `--yes`. `audit search` covers the last 24 hours unless `--since` says otherwise,
-and reaches back less than 31 days.
+asks first; without a terminal it needs `--yes`. `connection create --new-secret` and `connection rotate` ask for the
+password at the terminal; `--password-stdin` reads it from standard input. `connection test` and `rotate` wait up to
+2 minutes (`--timeout 5m`) and exit 0 only when the test passed. `audit search` covers the last 24 hours unless
+`--since` says otherwise, and reaches back less than 31 days.
 `agent review` lists an agent's workspaces and credentials, not its roles and grants; it fails when it could not
 check a workspace. `mcp config` needs `--mcp-host` unless the platform is on this machine.
 

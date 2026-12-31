@@ -1,0 +1,256 @@
+// SPDX-License-Identifier: Apache-2.0
+//! Reading a password: from the terminal without showing it, or from standard input. Never from an argument, which
+//! other users of the machine can see and the shell writes to its history.
+
+use std::io::{BufRead, Read, Write};
+
+use crate::api::PlatformError;
+
+/// The longest password that is read; the platform takes at most 64 KiB.
+const MAX_BYTES: u64 = 64 * 1024;
+
+/// The terminal's echo.
+pub(crate) trait Echo {
+    /// Stops showing what is typed.
+    fn off(&mut self) -> std::io::Result<()>;
+    /// Shows it again.
+    fn on(&mut self);
+}
+
+/// Where a password comes from.
+pub(crate) struct Ask<'a> {
+    /// Whether a person sits at `input`.
+    pub(crate) terminal: bool,
+    /// Standard input.
+    pub(crate) input: &'a mut dyn BufRead,
+    /// Where the question goes: standard error, so that the output can be piped.
+    pub(crate) prompt: &'a mut dyn Write,
+    /// The echo of `input`.
+    pub(crate) echo: &'a mut dyn Echo,
+}
+
+impl Ask<'_> {
+    /// Says at once, before anything is asked of the platform, that no password can come.
+    pub(crate) fn ready(&self, from_stdin: bool) -> Result<(), PlatformError> {
+        if from_stdin || self.terminal {
+            return Ok(());
+        }
+        Err(PlatformError::Usage(
+            "nobody to ask for the password: add --password-stdin and write it to standard input"
+                .to_owned(),
+        ))
+    }
+
+    /// The password: what is on standard input when `from_stdin`, else what is typed after `question`. One line end
+    /// after it is not part of it.
+    pub(crate) fn password(
+        &mut self,
+        question: &str,
+        from_stdin: bool,
+    ) -> Result<String, PlatformError> {
+        self.ready(from_stdin)?;
+        let mut bytes = Vec::new();
+        let read = if from_stdin {
+            // One byte more than the longest, and a line end: enough to tell that it is too long.
+            self.input.take(MAX_BYTES + 3).read_to_end(&mut bytes)
+        } else {
+            self.echo.off().map_err(|e| {
+                PlatformError::Usage(format!(
+                    "cannot hide what is typed here ({e}): add --password-stdin and write the password to standard \
+                     input"
+                ))
+            })?;
+            let _ = write!(self.prompt, "{question}: ");
+            let _ = self.prompt.flush();
+            let read = self.input.take(MAX_BYTES + 3).read_until(b'\n', &mut bytes);
+            self.echo.on();
+            // The line end that was typed was not shown either.
+            let _ = writeln!(self.prompt);
+            read
+        };
+        read.map_err(|e| PlatformError::Other(format!("could not read the password: {e}")))?;
+        if bytes.last() == Some(&b'\n') {
+            bytes.pop();
+            if bytes.last() == Some(&b'\r') {
+                bytes.pop();
+            }
+        }
+        if bytes.is_empty() {
+            return Err(PlatformError::Usage("the password is empty".to_owned()));
+        }
+        if u64::try_from(bytes.len()).is_ok_and(|n| n > MAX_BYTES) {
+            return Err(PlatformError::Usage(
+                "the password is longer than 64 KiB".to_owned(),
+            ));
+        }
+        String::from_utf8(bytes)
+            .map_err(|_| PlatformError::Usage("the password is not UTF-8 text".to_owned()))
+    }
+}
+
+/// The echo of the terminal on standard input.
+#[derive(Debug, Default)]
+pub(crate) struct Terminal;
+
+#[cfg(unix)]
+mod unix {
+    use std::sync::{Mutex, OnceLock, PoisonError};
+
+    use rustix::termios::{LocalModes, OptionalActions, Termios, tcgetattr, tcsetattr};
+    use signal_hook::consts::{SIGINT, SIGTERM};
+
+    /// How the terminal was while its echo is off.
+    static BEFORE: Mutex<Option<Termios>> = Mutex::new(None);
+
+    fn restore() {
+        // Under the lock to the end, so that `off` in another thread cannot fall between.
+        let mut before = BEFORE.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(modes) = before.take() {
+            // Nothing is left to do when the terminal is gone.
+            let _ = tcsetattr(std::io::stdin(), OptionalActions::Now, &modes);
+        }
+    }
+
+    /// From the first call on, SIGINT and SIGTERM give the terminal its echo back before they end the process.
+    fn restore_on_interrupt() -> std::io::Result<()> {
+        static INSTALLED: OnceLock<()> = OnceLock::new();
+        if INSTALLED.get().is_some() {
+            return Ok(());
+        }
+        let mut signals = signal_hook::iterator::Signals::new([SIGINT, SIGTERM])?;
+        INSTALLED.get_or_init(|| {
+            std::thread::spawn(move || {
+                if signals.forever().next().is_some() {
+                    restore();
+                    std::process::exit(crate::platform::EXIT_INTERRUPTED);
+                }
+            });
+        });
+        Ok(())
+    }
+
+    impl super::Echo for super::Terminal {
+        fn off(&mut self) -> std::io::Result<()> {
+            restore_on_interrupt()?;
+            let mut before = BEFORE.lock().unwrap_or_else(PoisonError::into_inner);
+            let modes = tcgetattr(std::io::stdin())?;
+            let mut hidden = modes.clone();
+            hidden.local_modes.remove(LocalModes::ECHO);
+            // `Flush` drops what was typed before the question.
+            tcsetattr(std::io::stdin(), OptionalActions::Flush, &hidden)?;
+            *before = Some(modes);
+            Ok(())
+        }
+
+        fn on(&mut self) {
+            restore();
+        }
+    }
+}
+
+#[cfg(not(unix))]
+impl Echo for Terminal {
+    fn off(&mut self) -> std::io::Result<()> {
+        Err(std::io::Error::new(
+            std::io::ErrorKind::Unsupported,
+            "not supported on this system",
+        ))
+    }
+
+    fn on(&mut self) {}
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// An echo that notes what is asked of it.
+    #[derive(Default)]
+    struct Noted(Vec<&'static str>, bool);
+
+    impl Echo for Noted {
+        fn off(&mut self) -> std::io::Result<()> {
+            if self.1 {
+                return Err(std::io::Error::other("no terminal"));
+            }
+            self.0.push("off");
+            Ok(())
+        }
+
+        fn on(&mut self) {
+            self.0.push("on");
+        }
+    }
+
+    type Asked = (Result<String, (i32, String)>, String, Vec<&'static str>);
+
+    fn ask(input: &[u8], terminal: bool, from_stdin: bool, broken: bool) -> Asked {
+        let mut echo = Noted(Vec::new(), broken);
+        let mut prompt = Vec::new();
+        let mut reader = input;
+        let answer = Ask {
+            terminal,
+            input: &mut reader,
+            prompt: &mut prompt,
+            echo: &mut echo,
+        }
+        .password("Password", from_stdin)
+        .map_err(|e| (e.exit_code(), e.to_string()));
+        (answer, String::from_utf8(prompt).unwrap(), echo.0)
+    }
+
+    #[test]
+    fn a_typed_password_is_hidden_and_ends_at_the_line_end() {
+        let (answer, prompt, echo) = ask(b" se cret \nmore", true, false, false);
+        assert_eq!(answer.unwrap(), " se cret ");
+        assert_eq!(prompt, "Password: \n");
+        assert_eq!(echo, ["off", "on"]);
+        // The echo comes back when nothing was typed.
+        let (answer, _, echo) = ask(b"", true, false, false);
+        assert_eq!(answer.unwrap_err().0, 2);
+        assert_eq!(echo, ["off", "on"]);
+    }
+
+    #[test]
+    fn standard_input_is_read_whole_without_its_last_line_end() {
+        for (input, want) in [
+            (&b"a\nb\n"[..], "a\nb"),
+            (b"a\r\n", "a"),
+            (b"a", "a"),
+            (b"a\n\n", "a\n"),
+        ] {
+            let (answer, prompt, echo) = ask(input, false, true, false);
+            assert_eq!(answer.unwrap(), want);
+            assert_eq!((prompt.as_str(), echo.len()), ("", 0));
+        }
+    }
+
+    #[test]
+    fn no_password_is_a_usage_error() {
+        let long = vec![b'x'; 64 * 1024 + 1];
+        for (input, says) in [
+            (&b"\n"[..], "empty"),
+            (&long, "longer than 64 KiB"),
+            (&[0xff, b'\n'], "not UTF-8"),
+        ] {
+            let (code, message) = ask(input, false, true, false).0.unwrap_err();
+            assert_eq!(code, 2);
+            assert!(message.contains(says), "{message}");
+        }
+        let longest = [&long[1..], b"\r\n"].concat();
+        let (answer, ..) = ask(&longest, false, true, false);
+        assert_eq!(answer.unwrap().len(), 64 * 1024);
+        let (code, message) = ask(b"x\n", false, false, false).0.unwrap_err();
+        assert_eq!(code, 2);
+        assert!(message.contains("--password-stdin"), "{message}");
+    }
+
+    #[test]
+    fn a_password_is_not_read_when_it_would_be_shown() {
+        let (answer, prompt, _) = ask(b"x\n", true, false, true);
+        let (code, message) = answer.unwrap_err();
+        assert_eq!(code, 2);
+        assert!(message.contains("--password-stdin"), "{message}");
+        assert_eq!(prompt, "");
+    }
+}
