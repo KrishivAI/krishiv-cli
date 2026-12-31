@@ -527,7 +527,7 @@ const CALLS: &[Call] = &[
         path: "/api/v1/w/{ws}/connections",
         method: "get",
         request: None,
-        answer: Some(("Connection", &["id", "name", "kind", "options"])),
+        answer: Some(("Connection", &["id", "name", "kind", "options", "version"])),
         page: true,
         query: &[],
     },

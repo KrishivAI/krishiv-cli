@@ -232,8 +232,9 @@ pub fn run_connection(args: &ConnectionArgs) -> i32 {
     let mut err = std::io::stderr();
     let mut prompt = std::io::stderr();
     let mut stdin = std::io::stdin().lock();
-    let terminal = stdin.is_terminal();
-    let progress = terminal && std::io::stdout().is_terminal();
+    // The echo can be hidden on Unix only.
+    let terminal = cfg!(unix) && stdin.is_terminal();
+    let progress = stdin.is_terminal() && std::io::stdout().is_terminal();
     let workspace = std::env::var("KRISHIV_WORKSPACE")
         .ok()
         .filter(|v| !v.is_empty());
@@ -328,6 +329,7 @@ pub(crate) fn connection(
         ws: format!("/api/v1/w/{}", segment(&s.workspace(workspace)?)),
         s,
         json: args.as_json(),
+        named: args.workspace.clone(),
     };
     match &args.command {
         ConnectionCommand::List => {
@@ -408,6 +410,8 @@ struct Place {
     /// The workspace's path.
     ws: String,
     json: bool,
+    /// The workspace as `--workspace` names it.
+    named: Option<String>,
 }
 
 impl Place {
@@ -473,7 +477,12 @@ impl Place {
         } else {
             let name = text(&c, "name");
             let _ = writeln!(io.out, "created {name} ({})", server(&c));
-            let _ = writeln!(io.out, "test it with: krishiv connection test {name}");
+            let mut next = format!("krishiv connection test {}", quoted(&name));
+            if let Some(workspace) = &self.named {
+                next.push_str(" -w ");
+                next.push_str(&quoted(&api::clean(workspace)));
+            }
+            let _ = writeln!(io.out, "test it with: {next}");
         }
         Ok(())
     }
@@ -509,11 +518,16 @@ impl Place {
             .get("version")
             .and_then(Value::as_u64)
             .ok_or_else(|| api::missing("connections", "version"))?;
-        // The password goes to the host that is read here and shown, and to no other: `version` is of this reading.
+        // The test sends the password to the server that is read here and shown, and to no other: `version` is of this
+        // reading. Once it is saved, reads send it to the replica too.
+        let mut at = server(&c);
+        if c["options"]["read.replica_host"].is_string() {
+            at.push_str(" and its replica ");
+            at.push_str(&text(&c["options"], "read.replica_host"));
+        }
         let question = format!(
-            "New password of {} at {} (connection {})",
+            "New password of {} at {at} (connection {})",
             text(&c["options"], "user"),
-            server(&c),
             text(&c, "name")
         );
         let value = io.ask.password(&question, from_stdin)?;
@@ -523,7 +537,22 @@ impl Place {
             .post_if(&format!("{path}:rotate"), &json!({"value": value}), version)?;
         let shared: Vec<Value> = begun["shared_with"].as_array().cloned().unwrap_or_default();
         let others = begun["shared_with_others"].as_u64().unwrap_or(0);
-        let mut op = run.wait(begun, wait.timeout, io.out)?;
+        let mut op = match run.wait(begun.clone(), wait.timeout, io.out) {
+            Ok(op) => op,
+            Err(e) => {
+                // The rotation goes on, so its operation is named whatever ended the wait.
+                if self.json {
+                    let _ = writeln!(io.out, "{begun}");
+                } else {
+                    let _ = writeln!(
+                        io.out,
+                        "the rotation may still save the new password: see operation {}",
+                        text(&begun, "id")
+                    );
+                }
+                return Err(e);
+            }
+        };
         if let Some(op) = op.as_object_mut() {
             // Only the first answer has them.
             op.insert("shared_with".to_owned(), json!(shared));
@@ -577,7 +606,7 @@ impl Place {
             let _ = writeln!(out, "{op}");
         } else {
             for check in op["progress"]["checks"].as_array().into_iter().flatten() {
-                show(check, out);
+                show(check, state == "succeeded", out);
             }
         }
         if state != "succeeded" {
@@ -595,10 +624,23 @@ impl Place {
     }
 }
 
-/// One check of a test: its result and its name, and for one that failed the reason and what to do.
-fn show(check: &Value, out: &mut dyn Write) {
+/// `word` as one word of a shell's command line.
+fn quoted(word: &str) -> String {
+    let plain = |c: char| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.');
+    if !word.is_empty() && word.chars().all(plain) {
+        return word.to_owned();
+    }
+    format!("'{}'", word.replace('\'', r"'\''"))
+}
+
+/// One check of a test: its result and its name, and for one that failed the reason and what to do. One that failed
+/// in a test that `passed` only informs.
+fn show(check: &Value, passed: bool, out: &mut dyn Write) {
     let result = text(check, "result").replace('_', " ");
     let _ = write!(out, "{result:<8} {}", text(check, "name"));
+    if passed && result == "failed" {
+        let _ = write!(out, " (not needed to pass)");
+    }
     if check["message"].is_string() {
         let _ = write!(out, ": {}", text(check, "message"));
     }
@@ -776,6 +818,19 @@ mod tests {
         assert_eq!(
             did.out,
             "created shop (db.example.com:5432)\ntest it with: krishiv connection test shop\n"
+        );
+
+        let mut named = shop();
+        named["name"] = json!("the shop's");
+        let did = run(
+            &format!("{NEW} --secret a.b.c -w {WS}"),
+            vec![Reply::json(201, &named)],
+        );
+        assert!(
+            did.out
+                .ends_with(&format!(" test 'the shop'\\''s' -w {WS}\n")),
+            "{}",
+            did.out
         );
     }
 
@@ -975,6 +1030,79 @@ mod tests {
         let doc: Value = serde_json::from_str(&did.out).unwrap();
         assert_eq!(doc["shared_with"], json!(["shop_copy"]));
         assert_eq!(doc["shared_with_others"], 2);
+    }
+
+    #[test]
+    fn a_rotation_names_the_replica_that_gets_the_password_too() {
+        let mut shop = shop();
+        shop["options"]["read.replica_host"] = json!("10.0.0.7");
+        let did = typed(
+            "rotate shop",
+            true,
+            "n3w\n",
+            vec![list(&[shop]), op("succeeded", json!({}))],
+        );
+        assert_eq!(did.code, 0, "{}", did.err);
+        assert_eq!(
+            did.prompt,
+            "New password of app at db.example.com:5432 and its replica 10.0.0.7 (connection shop): \n"
+        );
+    }
+
+    #[test]
+    fn a_rotation_that_is_not_waited_for_names_its_operation() {
+        let begun = || op("pending", json!({"shared_with": ["shop_copy"]}));
+        for (more, polled) in [(" --timeout 0s", false), ("", true)] {
+            for flag in ["", " --json"] {
+                let mut replies = vec![list(&[shop()]), begun()];
+                if polled {
+                    replies.push(refused(404, "KRISHIV_NO_SUCH_OPERATION"));
+                }
+                let did = typed(
+                    &format!("rotate shop --password-stdin{more}{flag}"),
+                    false,
+                    "n3w",
+                    replies,
+                );
+                assert_ne!(did.code, 0);
+                if flag.is_empty() {
+                    assert!(
+                        did.out
+                            .contains("may still save the new password: see operation op_1"),
+                        "{}",
+                        did.out
+                    );
+                } else {
+                    let doc: Value = serde_json::from_str(&did.out).unwrap();
+                    assert_eq!(
+                        (&doc["id"], &doc["shared_with"]),
+                        (&json!("op_1"), &json!(["shop_copy"]))
+                    );
+                }
+                assert!(!did.err.contains("was not saved"), "{}", did.err);
+            }
+        }
+    }
+
+    #[test]
+    fn a_check_that_only_informs_says_so() {
+        let did = run(
+            "test shop",
+            vec![
+                list(&[shop()]),
+                op(
+                    "succeeded",
+                    json!({"progress": {"checks": [{"name": "cdc_setup", "result": "failed", "message": "Off."}]}}),
+                ),
+            ],
+        );
+        assert_eq!(did.code, 0);
+        assert!(
+            did.out
+                .starts_with("failed   cdc_setup (not needed to pass): Off.\n"),
+            "{}",
+            did.out
+        );
     }
 
     #[test]

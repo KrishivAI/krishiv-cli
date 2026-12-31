@@ -363,6 +363,9 @@ impl Run<'_> {
         if !wait.no_wait {
             op = self.wait(op, wait.timeout, out)?;
         }
+        if op["id"].as_str().is_none() {
+            return Err(api::missing(&self.what, "id"));
+        }
         let shown = text(&op, "id");
         let what = &self.what;
         let state = text(&op, "state");

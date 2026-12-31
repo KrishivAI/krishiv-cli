@@ -30,6 +30,10 @@ signal-hook = { workspace = true, optional = true }
 rcgen.workspace = true
 tempfile.workspace = true
 
+# `tests/terminal.rs` runs the command at a terminal of its own.
+[target.'cfg(unix)'.dev-dependencies]
+rustix = { workspace = true, features = ["pty"] }
+
 [features]
 # The command library (`login`, `whoami`, `logout` and their flags) for a binary built with clap.
 default = ["commands"]

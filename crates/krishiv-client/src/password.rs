@@ -97,32 +97,62 @@ mod unix {
     use std::sync::{Mutex, OnceLock, PoisonError};
 
     use rustix::termios::{LocalModes, OptionalActions, Termios, tcgetattr, tcsetattr};
-    use signal_hook::consts::{SIGINT, SIGTERM};
+    use signal_hook::consts::{SIGCONT, SIGHUP, SIGINT, SIGQUIT, SIGTERM, SIGTSTP};
+    use signal_hook::low_level::emulate_default_handler;
 
     /// How the terminal was while its echo is off.
     static BEFORE: Mutex<Option<Termios>> = Mutex::new(None);
 
-    fn restore() {
-        // Under the lock to the end, so that `off` in another thread cannot fall between.
-        let mut before = BEFORE.lock().unwrap_or_else(PoisonError::into_inner);
-        if let Some(modes) = before.take() {
-            // Nothing is left to do when the terminal is gone.
-            let _ = tcsetattr(std::io::stdin(), OptionalActions::Now, &modes);
+    fn set(modes: &Termios) {
+        // Nothing is left to do when the terminal is gone.
+        let _ = tcsetattr(std::io::stdin(), OptionalActions::Now, modes);
+    }
+
+    fn without_echo(modes: &Termios) -> Termios {
+        let mut hidden = modes.clone();
+        hidden.local_modes.remove(LocalModes::ECHO);
+        hidden
+    }
+
+    /// What `signal` does while a password may be asked for: the terminal has its echo back before the process ends
+    /// or stops, and loses it again when the process goes on.
+    fn on_signal(signal: i32) {
+        let before = BEFORE.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(modes) = &*before {
+            if signal == SIGCONT {
+                // The shell gives a job its terminal back with the echo on.
+                set(&without_echo(modes));
+            } else {
+                set(modes);
+            }
+        }
+        match signal {
+            SIGCONT => {}
+            SIGTSTP => {
+                drop(before);
+                let _ = emulate_default_handler(SIGTSTP);
+            }
+            // These two end the process with the lock held, so that `off` cannot hide the echo in between.
+            SIGHUP | SIGQUIT => {
+                let _ = emulate_default_handler(signal);
+            }
+            _ => std::process::exit(crate::platform::EXIT_INTERRUPTED),
         }
     }
 
-    /// From the first call on, SIGINT and SIGTERM give the terminal its echo back before they end the process.
-    fn restore_on_interrupt() -> std::io::Result<()> {
+    /// From the first call on, signals go through [`on_signal`].
+    fn handle_signals() -> std::io::Result<()> {
         static INSTALLED: OnceLock<()> = OnceLock::new();
         if INSTALLED.get().is_some() {
             return Ok(());
         }
-        let mut signals = signal_hook::iterator::Signals::new([SIGINT, SIGTERM])?;
+        let mut signals = signal_hook::iterator::Signals::new([
+            SIGCONT, SIGHUP, SIGINT, SIGQUIT, SIGTERM, SIGTSTP,
+        ])?;
         INSTALLED.get_or_init(|| {
             std::thread::spawn(move || {
-                if signals.forever().next().is_some() {
-                    restore();
-                    std::process::exit(crate::platform::EXIT_INTERRUPTED);
+                for signal in signals.forever() {
+                    on_signal(signal);
                 }
             });
         });
@@ -131,19 +161,24 @@ mod unix {
 
     impl super::Echo for super::Terminal {
         fn off(&mut self) -> std::io::Result<()> {
-            restore_on_interrupt()?;
+            handle_signals()?;
             let mut before = BEFORE.lock().unwrap_or_else(PoisonError::into_inner);
             let modes = tcgetattr(std::io::stdin())?;
-            let mut hidden = modes.clone();
-            hidden.local_modes.remove(LocalModes::ECHO);
             // `Flush` drops what was typed before the question.
-            tcsetattr(std::io::stdin(), OptionalActions::Flush, &hidden)?;
+            tcsetattr(
+                std::io::stdin(),
+                OptionalActions::Flush,
+                &without_echo(&modes),
+            )?;
             *before = Some(modes);
             Ok(())
         }
 
         fn on(&mut self) {
-            restore();
+            let mut before = BEFORE.lock().unwrap_or_else(PoisonError::into_inner);
+            if let Some(modes) = before.take() {
+                set(&modes);
+            }
         }
     }
 }

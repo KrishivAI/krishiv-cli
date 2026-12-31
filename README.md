@@ -40,7 +40,9 @@ krishiv audit search -w prod --action compute. --since 7d   # newest first; also
 `compute start`, `stop`, `restart` and `resize` wait up to 10 minutes (`--timeout 30m`, or `--no-wait`). `compute delete`
 asks first; without a terminal it needs `--yes`. `connection create --new-secret` and `connection rotate` ask for the
 password at the terminal; `--password-stdin` reads it from standard input. `connection test` and `rotate` wait up to
-2 minutes (`--timeout 5m`) and exit 0 only when the test passed. `audit search` covers the last 24 hours unless
+2 minutes (`--timeout 5m`) and exit 0 only when the test passed; with `--json` the operation, which names the check that
+failed, is on stdout in both cases. Other connections that use the same secret get the new password too, and `rotate`
+names them. On Windows only `--password-stdin` works. `audit search` covers the last 24 hours unless
 `--since` says otherwise, and reaches back less than 31 days.
 `agent review` lists an agent's workspaces and credentials, not its roles and grants; it fails when it could not
 check a workspace. `mcp config` needs `--mcp-host` unless the platform is on this machine.
