@@ -78,6 +78,13 @@ impl Ask<'_> {
         if bytes.is_empty() {
             return Err(PlatformError::Usage("the password is empty".to_owned()));
         }
+        // The keys that stop a process are typed as characters while the echo is off.
+        if !from_stdin && bytes.iter().any(|b| matches!(b, 0x19 | 0x1a)) {
+            return Err(PlatformError::Usage(
+                "Ctrl-Z and Ctrl-Y do nothing while a password is typed, and cannot be part of it: start again"
+                    .to_owned(),
+            ));
+        }
         if u64::try_from(bytes.len()).is_ok_and(|n| n > MAX_BYTES) {
             return Err(PlatformError::Usage(
                 "the password is longer than 64 KiB".to_owned(),
@@ -96,9 +103,24 @@ pub(crate) struct Terminal;
 mod unix {
     use std::sync::{Mutex, OnceLock, PoisonError};
 
-    use rustix::termios::{LocalModes, OptionalActions, Termios, tcgetattr, tcsetattr};
-    use signal_hook::consts::{SIGCONT, SIGHUP, SIGINT, SIGQUIT, SIGTERM, SIGTSTP};
+    use rustix::termios::{
+        LocalModes, OptionalActions, SpecialCodeIndex, Termios, tcgetattr, tcsetattr,
+    };
+    use signal_hook::consts::{SIGCONT, SIGHUP, SIGINT, SIGQUIT, SIGTERM};
     use signal_hook::low_level::emulate_default_handler;
+
+    /// The value of a special character that no key gives (`_POSIX_VDISABLE`).
+    const NO_KEY: u8 = if cfg!(any(
+        target_vendor = "apple",
+        target_os = "freebsd",
+        target_os = "netbsd",
+        target_os = "openbsd",
+        target_os = "dragonfly"
+    )) {
+        0xff
+    } else {
+        0
+    };
 
     /// How the terminal was while its echo is off.
     static BEFORE: Mutex<Option<Termios>> = Mutex::new(None);
@@ -108,14 +130,27 @@ mod unix {
         let _ = tcsetattr(std::io::stdin(), OptionalActions::Now, modes);
     }
 
+    /// `modes` without the echo and without the keys that stop the process: nobody might continue it, and what is
+    /// typed at a stopped process is shown when the shell turns the echo on.
     fn without_echo(modes: &Termios) -> Termios {
         let mut hidden = modes.clone();
         hidden.local_modes.remove(LocalModes::ECHO);
+        hidden.special_codes[SpecialCodeIndex::VSUSP] = NO_KEY;
+        #[cfg(any(
+            target_vendor = "apple",
+            target_os = "freebsd",
+            target_os = "netbsd",
+            target_os = "openbsd",
+            target_os = "dragonfly"
+        ))]
+        {
+            hidden.special_codes[SpecialCodeIndex::VDSUSP] = NO_KEY;
+        }
         hidden
     }
 
-    /// What `signal` does while a password may be asked for: the terminal has its echo back before the process ends
-    /// or stops, and loses it again when the process goes on.
+    /// What `signal` does while a password may be asked for: the terminal has its echo back before the process
+    /// ends, and loses it again when a process that was stopped from outside goes on.
     fn on_signal(signal: i32) {
         let before = BEFORE.lock().unwrap_or_else(PoisonError::into_inner);
         if let Some(modes) = &*before {
@@ -128,10 +163,6 @@ mod unix {
         }
         match signal {
             SIGCONT => {}
-            SIGTSTP => {
-                drop(before);
-                let _ = emulate_default_handler(SIGTSTP);
-            }
             // These two end the process with the lock held, so that `off` cannot hide the echo in between.
             SIGHUP | SIGQUIT => {
                 let _ = emulate_default_handler(signal);
@@ -146,9 +177,8 @@ mod unix {
         if INSTALLED.get().is_some() {
             return Ok(());
         }
-        let mut signals = signal_hook::iterator::Signals::new([
-            SIGCONT, SIGHUP, SIGINT, SIGQUIT, SIGTERM, SIGTSTP,
-        ])?;
+        let mut signals =
+            signal_hook::iterator::Signals::new([SIGCONT, SIGHUP, SIGINT, SIGQUIT, SIGTERM])?;
         INSTALLED.get_or_init(|| {
             std::thread::spawn(move || {
                 for signal in signals.forever() {
@@ -272,6 +302,11 @@ mod tests {
             assert_eq!(code, 2);
             assert!(message.contains(says), "{message}");
         }
+        // Ctrl-Z does not stop the command here, and does not end up in the password unseen.
+        let (code, message) = ask(b"a\x1ab\n", true, false, false).0.unwrap_err();
+        assert_eq!(code, 2);
+        assert!(message.contains("Ctrl-Z"), "{message}");
+        assert_eq!(ask(b"a\x1ab\n", false, true, false).0.unwrap(), "a\x1ab");
         let longest = [&long[1..], b"\r\n"].concat();
         let (answer, ..) = ask(&longest, false, true, false);
         assert_eq!(answer.unwrap().len(), 64 * 1024);

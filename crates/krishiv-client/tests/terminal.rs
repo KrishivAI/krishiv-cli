@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 //! `krishiv connection rotate` at a real terminal: what is typed as the password is never shown, and the terminal has
-//! its echo back however the command ends or stops.
+//! its echo back however the command ends.
 
 #![cfg(all(unix, feature = "commands"))]
 #![expect(
@@ -19,7 +19,9 @@ use std::time::{Duration, Instant};
 
 use rustix::process::{Pid, Signal, kill_process};
 use rustix::pty::{OpenptFlags, grantpt, openpt, ptsname, unlockpt};
-use rustix::termios::{LocalModes, tcgetattr};
+use rustix::termios::{
+    LocalModes, OptionalActions, SpecialCodeIndex, Termios, tcgetattr, tcsetattr,
+};
 
 const LIST: &str = r#"{"items": [{"id": "con_1", "name": "shop", "version": 3,
     "options": {"host": "db.example.com", "port": 5432, "user": "app"}}]}"#;
@@ -56,6 +58,9 @@ fn answer(mut stream: &TcpStream) {
         body.len()
     );
 }
+
+/// The key that stops a process, on a new terminal.
+const CTRL_Z: u8 = 0x1a;
 
 /// A terminal with the command asking for a password at it.
 struct Asking {
@@ -110,9 +115,12 @@ impl Asking {
         asking
     }
 
+    fn modes(&self) -> Termios {
+        tcgetattr(&self.terminal).unwrap()
+    }
+
     fn echo(&self) -> bool {
-        let modes = tcgetattr(&self.terminal).unwrap();
-        modes.local_modes.contains(LocalModes::ECHO)
+        self.modes().local_modes.contains(LocalModes::ECHO)
     }
 
     /// Waits until what is typed is shown (`true`) or hidden.
@@ -171,10 +179,28 @@ fn the_echo_comes_back_when_a_signal_ends_the_command() {
 }
 
 #[test]
-fn a_stopped_command_gives_the_echo_back_and_hides_it_again_when_it_goes_on() {
+fn no_key_stops_the_command_while_the_echo_is_off() {
     let mut asking = Asking::start();
-    asking.signal(Signal::TSTP);
-    asking.wait_for_echo(true);
+    // An orphaned process group has no shell that would continue it.
+    let suspend = asking.modes().special_codes[SpecialCodeIndex::VSUSP];
+    assert_ne!(suspend, CTRL_Z);
+    asking.person.write_all(b"n3w\n").unwrap();
+    let status = asking.command.wait().unwrap();
+    assert!(status.success(), "{status}");
+    assert_eq!(
+        asking.modes().special_codes[SpecialCodeIndex::VSUSP],
+        CTRL_Z
+    );
+}
+
+#[test]
+fn a_command_that_goes_on_hides_the_echo_again() {
+    let mut asking = Asking::start();
+    // As a shell does that takes the terminal while the command is stopped.
+    let mut modes = asking.modes();
+    modes.local_modes.insert(LocalModes::ECHO);
+    tcsetattr(&asking.terminal, OptionalActions::Now, &modes).unwrap();
+    assert!(asking.echo());
     asking.signal(Signal::CONT);
     asking.wait_for_echo(false);
     asking.person.write_all(b"n3w\n").unwrap();

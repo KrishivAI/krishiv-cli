@@ -477,10 +477,13 @@ impl Place {
         } else {
             let name = text(&c, "name");
             let _ = writeln!(io.out, "created {name} ({})", server(&c));
-            let mut next = format!("krishiv connection test {}", quoted(&name));
+            let mut next = format!(
+                "krishiv connection test {}",
+                crate::platform::shell_word(&name)
+            );
             if let Some(workspace) = &self.named {
                 next.push_str(" -w ");
-                next.push_str(&quoted(&api::clean(workspace)));
+                next.push_str(&crate::platform::shell_word(&api::clean(workspace)));
             }
             let _ = writeln!(io.out, "test it with: {next}");
         }
@@ -622,15 +625,6 @@ impl Place {
         }
         Ok(())
     }
-}
-
-/// `word` as one word of a shell's command line.
-fn quoted(word: &str) -> String {
-    let plain = |c: char| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.');
-    if !word.is_empty() && word.chars().all(plain) {
-        return word.to_owned();
-    }
-    format!("'{}'", word.replace('\'', r"'\''"))
 }
 
 /// One check of a test: its result and its name, and for one that failed the reason and what to do. One that failed
