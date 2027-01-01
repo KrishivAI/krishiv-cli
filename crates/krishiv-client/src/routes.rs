@@ -81,15 +81,32 @@ impl Routes {
 
     /// `POST path` with `body`, once per call of this method (`Idempotency-Key`).
     pub(crate) fn post(&self, path: &str, body: Option<&Value>) -> Result<Value, PlatformError> {
+        self.post_with(path, body, &[])
+    }
+
+    /// `POST path` with `body`, refused when the object is no longer at `version` (`If-Match`).
+    pub(crate) fn post_if(
+        &self,
+        path: &str,
+        body: &Value,
+        version: u64,
+    ) -> Result<Value, PlatformError> {
+        self.post_with(path, Some(body), &[("If-Match", &format!("\"{version}\""))])
+    }
+
+    fn post_with(
+        &self,
+        path: &str,
+        body: Option<&Value>,
+        headers: &[(&str, &str)],
+    ) -> Result<Value, PlatformError> {
         let bytes = body.map(|b| b.to_string().into_bytes());
         let key = idempotency_key();
-        let resp = self.client.send_with(
-            "POST",
-            path,
-            Some(&self.token),
-            bytes.as_deref(),
-            &[("Idempotency-Key", &key)],
-        )?;
+        let mut all = vec![("Idempotency-Key", key.as_str())];
+        all.extend_from_slice(headers);
+        let resp =
+            self.client
+                .send_with("POST", path, Some(&self.token), bytes.as_deref(), &all)?;
         answer(&self.client, &resp)
     }
 

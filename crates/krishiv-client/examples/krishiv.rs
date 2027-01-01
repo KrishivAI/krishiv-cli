@@ -5,9 +5,10 @@
 
 use clap::{Parser, Subcommand};
 use krishiv_client::commands::{
-    AgentArgs, ApiArgs, ApprovalsArgs, AuditArgs, ComputeArgs, LoginArgs, LogoutArgs, McpArgs,
-    PlatformArgs, SqlArgs, WhoamiArgs, run_agent, run_api, run_approvals, run_audit, run_compute,
-    run_login, run_logout, run_mcp, run_platform, run_sql, run_whoami,
+    AgentArgs, ApiArgs, ApprovalsArgs, AuditArgs, ComputeArgs, ConnectionArgs, LoginArgs,
+    LogoutArgs, McpArgs, PlatformArgs, SqlArgs, WhoamiArgs, run_agent, run_api, run_approvals,
+    run_audit, run_compute, run_connection, run_login, run_logout, run_mcp, run_platform, run_sql,
+    run_whoami,
 };
 
 /// The Krishiv command line (example build).
@@ -40,6 +41,8 @@ enum Command {
     Approvals(ApprovalsArgs),
     /// Manage the computes of a workspace.
     Compute(ComputeArgs),
+    /// Manage the connections of a workspace to databases.
+    Connection(ConnectionArgs),
     /// Search a workspace's audit log.
     Audit(AuditArgs),
 }
@@ -57,6 +60,7 @@ fn main() {
         Command::Mcp(args) => run_mcp(args),
         Command::Approvals(args) => run_approvals(args),
         Command::Compute(args) => run_compute(args),
+        Command::Connection(args) => run_connection(args),
         Command::Audit(args) => run_audit(args),
     };
     std::process::exit(code);

@@ -21,7 +21,7 @@ serde_json.workspace = true
 thiserror.workspace = true
 
 # Unix: `krishiv sql --compute` cancels its statement on SIGINT or SIGTERM; `krishiv platform` checks who owns
-# the installation's host command before running it.
+# the installation's host command before running it; `krishiv connection` hides a password that is typed.
 [target.'cfg(unix)'.dependencies]
 rustix = { workspace = true, optional = true }
 signal-hook = { workspace = true, optional = true }
@@ -29,6 +29,10 @@ signal-hook = { workspace = true, optional = true }
 [dev-dependencies]
 rcgen.workspace = true
 tempfile.workspace = true
+
+# `tests/terminal.rs` runs the command at a terminal of its own.
+[target.'cfg(unix)'.dev-dependencies]
+rustix = { workspace = true, features = ["pty"] }
 
 [features]
 # The command library (`login`, `whoami`, `logout` and their flags) for a binary built with clap.
