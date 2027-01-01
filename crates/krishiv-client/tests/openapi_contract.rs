@@ -564,14 +564,7 @@ const CALLS: &[Call] = &[
         request: Some(("RotateConnection", &["value"])),
         answer: Some((
             "RotationStarted",
-            &[
-                "id",
-                "state",
-                "error",
-                "progress",
-                "shared_with",
-                "shared_with_others",
-            ],
+            &["id", "state", "error", "progress", "shared_with"],
         )),
         page: false,
         query: &[],

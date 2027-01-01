@@ -539,7 +539,6 @@ impl Place {
             .s
             .post_if(&format!("{path}:rotate"), &json!({"value": value}), version)?;
         let shared: Vec<Value> = begun["shared_with"].as_array().cloned().unwrap_or_default();
-        let others = begun["shared_with_others"].as_u64().unwrap_or(0);
         // Ctrl-C ends the command at once and not the rotation, so its operation is named before the wait. A script that
         // asked for JSON finds nothing but the error on standard error.
         if !ended(&begun) && (!self.json || io.ask.terminal) {
@@ -567,9 +566,8 @@ impl Place {
             }
         };
         if let Some(op) = op.as_object_mut() {
-            // Only the first answer has them.
+            // Only the first answer has it.
             op.insert("shared_with".to_owned(), json!(shared));
-            op.insert("shared_with_others".to_owned(), json!(others));
         }
         let result = self.report(&run.what, &op, io.out);
         if self.json {
@@ -581,16 +579,11 @@ impl Place {
             )));
         }
         result?;
-        let mut also: Vec<String> = shared
+        let also: Vec<String> = shared
             .iter()
             .filter_map(Value::as_str)
             .map(api::clean)
             .collect();
-        if others > 0 {
-            also.push(format!(
-                "{others} that you cannot see or that are not named"
-            ));
-        }
         if !also.is_empty() {
             let _ = writeln!(
                 io.out,
@@ -995,7 +988,7 @@ mod tests {
 
     #[test]
     fn a_rotation_names_the_version_it_read_and_the_other_connections() {
-        let begun = json!({"shared_with": ["shop_copy"], "shared_with_others": 2});
+        let begun = json!({"shared_with": ["shop_copy", "till"]});
         let did = typed(
             "rotate shop",
             true,
@@ -1016,7 +1009,7 @@ mod tests {
              rotation of shop goes on as operation op_1 if this command is stopped\n"
         );
         assert!(
-            did.out.contains("untested: shop_copy, 2 that"),
+            did.out.contains("untested: shop_copy, till\n"),
             "{}",
             did.out
         );
@@ -1033,8 +1026,7 @@ mod tests {
         );
         assert_eq!(did.lines()[0], "GET connections/CON");
         let doc: Value = serde_json::from_str(&did.out).unwrap();
-        assert_eq!(doc["shared_with"], json!(["shop_copy"]));
-        assert_eq!(doc["shared_with_others"], 2);
+        assert_eq!(doc["shared_with"], json!(["shop_copy", "till"]));
     }
 
     #[test]

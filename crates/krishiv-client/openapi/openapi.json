@@ -2529,17 +2529,6 @@
           },
           {
             "in": "header",
-            "name": "Idempotency-Key",
-            "required": false,
-            "schema": {
-              "maxLength": 255,
-              "minLength": 1,
-              "pattern": "^[!-~]{1,255}$",
-              "type": "string"
-            }
-          },
-          {
-            "in": "header",
             "name": "If-Match",
             "required": true,
             "schema": {
@@ -2585,6 +2574,13 @@
             }
           },
           "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
             "headers": {
               "X-Request-Id": {
                 "schema": {
@@ -2595,6 +2591,13 @@
             }
           },
           "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
             "headers": {
               "X-Request-Id": {
                 "schema": {
@@ -2605,6 +2608,13 @@
             }
           },
           "412": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
             "headers": {
               "X-Request-Id": {
                 "schema": {
@@ -2615,6 +2625,13 @@
             }
           },
           "413": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
             "headers": {
               "X-Request-Id": {
                 "schema": {
@@ -2625,6 +2642,13 @@
             }
           },
           "429": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
             "headers": {
               "X-Request-Id": {
                 "schema": {
@@ -2635,6 +2659,13 @@
             }
           },
           "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
             "headers": {
               "X-Request-Id": {
                 "schema": {
@@ -2733,6 +2764,13 @@
             }
           },
           "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
             "headers": {
               "X-Request-Id": {
                 "schema": {
@@ -2743,6 +2781,13 @@
             }
           },
           "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
             "headers": {
               "X-Request-Id": {
                 "schema": {
@@ -2753,6 +2798,13 @@
             }
           },
           "429": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
             "headers": {
               "X-Request-Id": {
                 "schema": {
@@ -3160,17 +3212,6 @@
             "name": "ws",
             "required": true,
             "schema": {
-              "type": "string"
-            }
-          },
-          {
-            "in": "header",
-            "name": "Idempotency-Key",
-            "required": false,
-            "schema": {
-              "maxLength": 255,
-              "minLength": 1,
-              "pattern": "^[!-~]{1,255}$",
               "type": "string"
             }
           },
@@ -4127,6 +4168,12 @@
           "enforcement": {
             "$ref": "#/components/schemas/LimitEnforcement"
           },
+          "engine_fallback": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "engine_setting": {
             "type": "string"
           },
@@ -4251,6 +4298,16 @@
             "type": [
               "string",
               "null"
+            ]
+          },
+          "start_waiting": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/StartWaiting"
+              },
+              {
+                "type": "null"
+              }
             ]
           },
           "state": {
@@ -5787,15 +5844,10 @@
                   "type": "string"
                 },
                 "type": "array"
-              },
-              "shared_with_others": {
-                "minimum": 0,
-                "type": "integer"
               }
             },
             "required": [
-              "shared_with",
-              "shared_with_others"
+              "shared_with"
             ],
             "type": "object"
           }
@@ -6047,6 +6099,25 @@
             "type": "string"
           }
         ]
+      },
+      "StartWaiting": {
+        "properties": {
+          "message": {
+            "type": "string"
+          },
+          "reason": {
+            "type": "string"
+          },
+          "since": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "reason",
+          "message",
+          "since"
+        ],
+        "type": "object"
       },
       "StatementBody": {
         "properties": {
